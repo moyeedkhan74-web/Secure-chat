@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>SecureChat • Sign In with Google</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0f172a" />
+
+    <!-- Tailwind (CDN) -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+      tailwind.config = {
+        darkMode: 'class',
+        theme: { extend: { colors: { background:"#0B1220", primary:"#00D4FF" } } }
+      };
+    </script>
+
+    <!-- Firebase (Compat CDN) -->
+    <script src="https://www.gstatic.com/firebasejs/10.13.1/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.13.1/firebase-analytics-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.13.1/firebase-auth-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.13.1/firebase-firestore-compat.js"></script>
+
+    <!-- React + ReactDOM + Babel -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script crossorigin src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <style>
+      html,body,#root{height:100%}
+      body{margin:0}
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+
+    <!-- Firebase init -->
+    <script>
+      const firebaseConfig = {
+        apiKey: "AIzaSyCCGTAqwpJSul2XYzesYAXRbkWF4IKDLQs",
+        authDomain: "my-text-app-e08e5.firebaseapp.com",
+        projectId: "my-text-app-e08e5",
+        storageBucket: "my-text-app-e08e5.firebasestorage.app",
+        messagingSenderId: "177384588311",
+        appId: "1:177384588311:web:fa601a61aadd798498c852",
+        measurementId: "G-VN1B8EFQZ8"
+      };
+      firebase.initializeApp(firebaseConfig);
+      try { firebase.analytics(); } catch(e){}
+      window.__auth = firebase.auth();
+      window.__db = firebase.firestore();
+      window.__googleProvider = new firebase.auth.GoogleAuthProvider();
+      window.__serverTimestamp = firebase.firestore.FieldValue.serverTimestamp;
+    </script>
+
+    <script type="text/babel">
+      const { useState, useEffect } = React;
+
+      // Always redirect to a file in the same folder as this page
+      function goHome() {
+        const base = window.location.href.substring(0, window.location.href.lastIndexOf('/') + 1);
+        window.location.href = base + 'home.html'; // change if your home file has another name
+      }
+
+      // Dark mode
+      function useDarkMode() {
+        const get = () => localStorage.getItem('theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        const [theme, setTheme] = useState(get());
+        useEffect(()=>{
+          localStorage.setItem('theme', theme);
+          const r=document.documentElement;
+          if(theme==='dark') r.classList.add('dark'); else r.classList.remove('dark');
+          document.body.style.backgroundColor = theme==='dark' ? '#0f172a' : '#f3f4f6';
+          document.body.style.color = theme==='dark' ? '#e5e7eb' : '#111827';
+        },[theme]);
+        return { theme, toggle: ()=>setTheme(t=>t==='dark'?'light':'dark') };
+      }
+
+      const ThemeToggle = ({theme,onToggle}) => (
+        <button onClick={onToggle} className="rounded-lg px-3 py-2 border transition bg-white/10 border-white/20 text-white hover:bg-white/20">
+          {theme==='dark'?'☀️ Light':'🌙 Dark'}
+        </button>
+      );
+
+      // Deterministic Assigned ID from email
+      async function assignedIdFromEmail(email) {
+        const e=(email||'').trim().toLowerCase();
+        const local=(e.split('@')[0]||'user').replace(/[^a-z0-9]/gi,'').slice(0,12)||'user';
+        try{
+          const buf=await crypto.subtle.digest('SHA-256', new TextEncoder().encode(e));
+          const hex=[...new Uint8Array(buf)].map(b=>b.toString(16).padStart(2,'0')).join('');
+          return `sc_${local}_${hex.slice(0,6)}`;
+        }catch{
+          let h=0;for(let i=0;i<e.length;i++)h=(h*31+e.charCodeAt(i))>>>0;
+          return `sc_${local}_${h.toString(36).slice(0,6)}`;
+        }
+      }
+
+      // Create/update user doc; also write public profile index profiles/{assignedId}
+      async function ensureUserDocOnce(u, nameMaybe) {
+        const ref = __db.collection('users').doc(u.uid);
+        const displayName = (nameMaybe && nameMaybe.trim()) || u.displayName || (u.email && u.email.split('@')[0]) || 'User';
+
+        const assigned = await __db.runTransaction(async (tx)=>{
+          const snap=await tx.get(ref);
+          let assignedId = snap.exists && snap.data().assignedId ? snap.data().assignedId : null;
+          if(!assignedId){
+            assignedId = await assignedIdFromEmail(u.email||'');
+            tx.set(ref,{
+              uid:u.uid, email:u.email||'', displayName, assignedId,
+              photoURL:u.photoURL||'', online:true,
+              createdAt: snap.exists ? (snap.data().createdAt || __serverTimestamp()) : __serverTimestamp(),
+              updatedAt: __serverTimestamp()
+            },{merge:true});
+          }else{
+            tx.set(ref,{ uid:u.uid, email:u.email||'', displayName, photoURL:u.photoURL||'', online:true, updatedAt:__serverTimestamp() },{merge:true});
+          }
+          return assignedId;
+        });
+
+        // Public index
+        try {
+          await __db.collection('profiles').doc(assigned).set({
+            assignedId: assigned, uid: u.uid, displayName, email: u.email || '',
+            updatedAt: __serverTimestamp()
+          }, { merge: true });
+        } catch (e) { console.warn('profiles index write failed', e); }
+
+        if (u.displayName !== displayName) { try { await u.updateProfile({ displayName }); } catch {} }
+        return assigned;
+      }
+
+      function SignIn() {
+        const { theme, toggle } = useDarkMode();
+        const [loading,setLoading]=useState(false);
+        const [error,setError]=useState('');
+
+        // Handle redirect result (mobile/fallback)
+        useEffect(()=>{
+          __auth.getRedirectResult().then(async (res)=>{
+            if(res && res.user){
+              const u=res.user;
+              await ensureUserDocOnce(u, u.displayName);
+              goHome();
+            }
+          }).catch(e=>setError(e.message||'Google sign-in failed.'));
+        },[]);
+
+        const googleClick = async () => {
+          setError(''); setLoading(true);
+          try {
+            // Try popup, fallback to redirect
+            const { user:u } = await __auth.signInWithPopup(__googleProvider);
+            await ensureUserDocOnce(u, u.displayName);
+            goHome();
+          } catch (e) {
+            if (e?.code === 'auth/popup-blocked' || e?.code === 'auth/popup-closed-by-user') {
+              try { await __auth.signInWithRedirect(__googleProvider); return; }
+              catch (re) { setError(re.message || 'Google sign-in (redirect) failed.'); }
+            } else {
+              setError(e.message || 'Google sign-in failed.');
+            }
+          } finally { setLoading(false); }
+        };
+
+        return (
+          <div className="relative min-h-screen bg-gradient-to-br from-blue-500 to-purple-600 flex items-center justify-center p-4">
+            <div className="absolute top-4 right-4">
+              <ThemeToggle theme={theme} onToggle={toggle}/>
+            </div>
+
+            <div className="bg-white dark:bg-gray-900 dark:text-gray-100 rounded-2xl shadow-2xl p-8 w-full max-w-md border dark:border-gray-800">
+              <div className="text-center mb-8">
+                <div className="w-20 h-20 bg-gradient-to-r from-blue-500 to-purple-600 rounded-full flex items-center justify-center mx-auto mb-4">💬</div>
+                <h1 className="text-3xl font-bold">SecureChat</h1>
+                <div className="mt-1 text-sm text-gray-500 dark:text-gray-400">💫 powered MK productions</div>
+                <p className="text-gray-600 dark:text-gray-300 mt-2">Sign in with Google</p>
+              </div>
+
+              {error && (
+                <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded-lg mb-4">
+                  {error}
+                </div>
+              )}
+
+              <button
+                onClick={googleClick}
+                disabled={loading}
+                className="w-full bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-700 text-gray-700 dark:text-gray-200 font-medium py-3 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700 disabled:opacity-50 transition flex items-center justify-center gap-2"
+              >
+                <span>🔍</span>
+                <span>{loading ? 'Connecting…' : 'Sign in with Google'}</span>
+              </button>
+            </div>
+          </div>
+        );
+      }
+
+      ReactDOM.createRoot(document.getElementById('root')).render(<SignIn />);
+    </script>
+  </body>
+</html>

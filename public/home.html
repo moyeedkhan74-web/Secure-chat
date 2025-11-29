@@ -1,0 +1,3168 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>SecureChat • Enhanced</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#0f172a" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            background:'#0B1220',
+            primary:'#00D4FF'
+          }
+        }
+      }
+    };
+  </script>
+  <script src="https://www.gstatic.com/firebasejs/10.13.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.13.1/firebase-analytics-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.13.1/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.13.1/firebase-firestore-compat.js"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <script crossorigin src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script type="module" src="https://cdn.jsdelivr.net/npm/emoji-picker-element@^1/index.js"></script>
+  <style>
+    html,body,#root{height:100%}
+    body{margin:0}
+    @keyframes slide-up-fade {
+      from { opacity: 0; transform: translateY(20px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .animate-slide {
+      animation: slide-up-fade 0.5s ease-out forwards;
+      opacity: 0;
+    }
+    .call-window-header { cursor: move; user-select: none; }
+    .resizable-handle {
+      position: absolute;
+      background: transparent;
+    }
+    .resizable-handle.se { bottom: 0; right: 0; width: 16px; height: 16px; cursor: se-resize; }
+    .neon-border {
+      box-shadow: 0 0 10px 2px #00d4ff, 0 0 20px 4px rgba(0, 212, 255, 0.5);
+      border: 2px solid #00d4ff;
+    }
+    @keyframes pulse-ring {
+      0% { transform: scale(0.8); opacity: 1; }
+      50% { transform: scale(1.2); opacity: 0.5; }
+      100% { transform: scale(0.8); opacity: 1; }
+    }
+    .on-hold-indicator {
+      animation: pulse-ring 2s ease-in-out infinite;
+    }
+    @keyframes ringing-pulse {
+      0% { box-shadow: 0 0 0 0px rgba(0, 212, 255, 0.7); }
+      100% { box-shadow: 0 0 0 45px rgba(0, 212, 255, 0); }
+    }
+    .ringing-avatar {
+      animation: ringing-pulse 1.5s ease-out infinite;
+    }
+
+    /* --- ANIMATION STYLES --- */
+    @keyframes lock-animation {
+      0%, 100% { transform: translateY(0); }
+      50% { transform: translateY(-3px); }
+    }
+    .lock-shackle {
+      animation: lock-animation 1.5s ease-in-out infinite;
+      transform-origin: bottom;
+    }
+    .animate-pop-in {
+        animation: pop-in 0.2s ease-out forwards;
+    }
+    @keyframes pop-in {
+        from { opacity: 0; transform: scale(0.9); }
+        to { opacity: 1; transform: scale(1); }
+    }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  
+  <script>
+    const firebaseConfig = {
+      apiKey: "AIzaSyCCGTAqwpJSul2XYzesYAXRbkWF4IKDLQs",
+      authDomain: "my-text-app-e08e5.firebaseapp.com",
+      projectId: "my-text-app-e08e5",
+      storageBucket: "my-text-app-e08e5.firebasestorage.app",
+      messagingSenderId: "177384588311",
+      appId: "1:177384588311:web:fa601a61aadd798498c852",
+      measurementId: "G-VN1B8EFQZ8"
+    };
+    
+    const cloudinaryConfig = {
+      cloudName: "dvi7ogcre",
+      uploadPreset: "my wo uploads"
+    };
+
+    const tenorConfig = {
+      apiKey: "AIzaSyAu803rPuGq45qWWFPdP0l-AzvlQMXGRvM",
+      clientKey: "securechat_demo_0.1"
+    };
+
+    firebase.initializeApp(firebaseConfig);
+    try { firebase.analytics(); } catch(e){}
+    window.__auth = firebase.auth();
+    window.__db = firebase.firestore();
+    window.__googleProvider = new firebase.auth.GoogleAuthProvider();
+    window.__serverTimestamp = firebase.firestore.FieldValue.serverTimestamp;
+  </script>
+
+  <script type="text/babel">
+    /* ---------- FRIEND SYSTEM (paste inside your existing <script type="text/babel">) ---------- */
+/* Uses: __db (firebase.firestore()), __auth (firebase.auth()), __serverTimestamp */
+
+const FRIEND_STATUS = {
+  PENDING: 'pending',
+  ACCEPTED: 'accepted',
+  REJECTED: 'rejected',
+  CANCELLED: 'cancelled'
+};
+
+// helper: normalize request id (sender_first format)
+function makeRequestId(fromUid, toUid){
+  return `${fromUid}_${toUid}`;
+}
+
+// helper: find profile doc by assignedId
+async function getProfileByAssignedId(assignedId){
+  if(!assignedId || !assignedId.trim()) throw new Error('Invalid Assigned ID');
+  const q = await __db.collection('profiles').where('assignedId', '==', assignedId.trim()).limit(1).get();
+  if(q.empty) return null;
+  const doc = q.docs[0];
+  return { id: doc.id, ...doc.data() }; // doc.id is assignedId (likely), data contains uid, displayName, photoURL
+}
+
+/* ----------- SEND FRIEND REQUEST ----------
+  - input: assignedId (the target user's assignedId)
+  - creates /friendRequests/{fromUid_toUid} with fields:
+    { from, to, status, createdAt, updatedAt, fromDisplayName, toDisplayName }
+  - it avoids duplicate requests (checks both directions)
+*/
+async function sendFriendRequestByAssignedId(assignedId){
+  const me = __auth.currentUser;
+  if(!me) throw new Error('Not authenticated');
+
+  const profile = await getProfileByAssignedId(assignedId);
+  if(!profile) throw new Error('No user found for that Assigned ID');
+
+  const toUid = profile.uid;
+  if(toUid === me.uid) throw new Error("You can't send a request to yourself");
+
+  // check existing friend relationship first
+  const friendDoc = await __db.collection('friends').doc(me.uid).collection('list').doc(toUid).get();
+  if(friendDoc.exists) throw new Error('You are already friends');
+
+  // check existing friendRequests (either direction)
+  const existing1 = await __db.collection('friendRequests').doc(makeRequestId(me.uid, toUid)).get();
+  const existing2 = await __db.collection('friendRequests').doc(makeRequestId(toUid, me.uid)).get();
+  if(existing1.exists && existing1.data().status === FRIEND_STATUS.PENDING) throw new Error('Request already sent');
+  if(existing2.exists && existing2.data().status === FRIEND_STATUS.PENDING) throw new Error('User already sent you a request — accept it instead');
+
+  // create request doc (ID from->to)
+  const reqId = makeRequestId(me.uid, toUid);
+  const docRef = __db.collection('friendRequests').doc(reqId);
+
+  await docRef.set({
+    from: me.uid,
+    to: toUid,
+    status: FRIEND_STATUS.PENDING,
+    createdAt: __serverTimestamp(),
+    updatedAt: __serverTimestamp(),
+    fromDisplayName: me.displayName || (me.email && me.email.split('@')[0]) || '',
+    toDisplayName: profile.displayName || ''
+  });
+
+  return { ok: true, id: reqId };
+}
+
+/* ----------- CANCEL OUTGOING REQUEST ----------
+   - Only the sender can cancel; deletes the friendRequests doc or marks cancelled
+*/
+async function cancelFriendRequest(requestId){
+  const me = __auth.currentUser;
+  if(!me) throw new Error('Not authenticated');
+  const docRef = __db.collection('friendRequests').doc(requestId);
+  const snap = await docRef.get();
+  if(!snap.exists) throw new Error('Request not found');
+  const data = snap.data();
+  if(data.from !== me.uid) throw new Error('Only sender can cancel');
+  // we can either delete or set status cancelled; here delete
+  await docRef.delete();
+  return { ok: true };
+}
+
+/* ----------- ACCEPT FRIEND REQUEST ----------
+   - Only the receiver (`to`) can accept.
+   - Transaction: set request.status = accepted; create friends entries both sides.
+*/
+async function acceptFriendRequest(requestId){
+  const me = __auth.currentUser;
+  if(!me) throw new Error('Not authenticated');
+  const reqRef = __db.collection('friendRequests').doc(requestId);
+
+  await __db.runTransaction(async tx => {
+    const reqSnap = await tx.get(reqRef);
+    if(!reqSnap.exists) throw new Error('Request not found');
+    const r = reqSnap.data();
+    if(r.to !== me.uid) throw new Error('Only the receiver can accept this request');
+    if(r.status !== FRIEND_STATUS.PENDING) throw new Error('Request is not pending');
+
+    // create friends entries for both users
+    const friendARef = __db.collection('friends').doc(r.from).collection('list').doc(r.to);
+    const friendBRef = __db.collection('friends').doc(r.to).collection('list').doc(r.from);
+
+    const now = __serverTimestamp();
+
+    tx.set(friendARef, { uid: r.to, createdAt: now, displayName: r.toDisplayName || '' }, { merge: true });
+    tx.set(friendBRef, { uid: r.from, createdAt: now, displayName: r.fromDisplayName || '' }, { merge: true });
+
+    // mark request accepted
+    tx.update(reqRef, { status: FRIEND_STATUS.ACCEPTED, updatedAt: now });
+  });
+
+  return { ok: true };
+}
+
+/* ----------- REJECT FRIEND REQUEST ----------
+   - Only receiver can reject; we mark as rejected (or delete)
+*/
+async function rejectFriendRequest(requestId){
+  const me = __auth.currentUser;
+  if(!me) throw new Error('Not authenticated');
+  const ref = __db.collection('friendRequests').doc(requestId);
+  const snap = await ref.get();
+  if(!snap.exists) throw new Error('Request not found');
+  const data = snap.data();
+  if(data.to !== me.uid) throw new Error('Only receiver can reject');
+  await ref.update({ status: FRIEND_STATUS.REJECTED, updatedAt: __serverTimestamp() });
+  return { ok: true };
+}
+
+/* ----------- UNFRIEND ----------
+   - Remove both friends entries
+*/
+async function unfriend(uidToRemove){
+  const me = __auth.currentUser;
+  if(!me) throw new Error('Not authenticated');
+  if(uidToRemove === me.uid) throw new Error("Can't unfriend yourself");
+
+  const aRef = __db.collection('friends').doc(me.uid).collection('list').doc(uidToRemove);
+  const bRef = __db.collection('friends').doc(uidToRemove).collection('list').doc(me.uid);
+
+  await __db.runTransaction(async tx => {
+    tx.delete(aRef);
+    tx.delete(bRef);
+  });
+  return { ok: true };
+}
+
+/* ----------- REAL-TIME LISTENERS (React hooks) ----------
+   - useIncomingRequests() -> [requests]
+   - useOutgoingRequests() -> [requests]
+   - useFriendsList() -> [friends]
+   Usage: call the hook inside a component (React) or use the plain listener code below.
+*/
+function useIncomingRequests(){
+  const [items, setItems] = React.useState([]);
+  useEffectOnceListenToRequests();
+
+  function useEffectOnceListenToRequests(){
+    React.useEffect(() => {
+      const me = __auth.currentUser;
+      if(!me) return;
+      const q = __db.collection('friendRequests').where('to', '==', me.uid).where('status', '==', FRIEND_STATUS.PENDING).orderBy('createdAt', 'desc');
+      const unsub = q.onSnapshot(snap => {
+        const arr = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        setItems(arr);
+      });
+      return () => unsub();
+    }, []);
+  }
+
+  return items;
+}
+
+function useOutgoingRequests(){
+  const [items, setItems] = React.useState([]);
+  React.useEffect(() => {
+    const me = __auth.currentUser;
+    if(!me) return;
+    const q = __db.collection('friendRequests').where('from', '==', me.uid).where('status', '==', FRIEND_STATUS.PENDING).orderBy('createdAt', 'desc');
+    const unsub = q.onSnapshot(snap => setItems(snap.docs.map(d=>({id:d.id,...d.data()}))));
+    return () => unsub();
+  }, []);
+  return items;
+}
+
+function useFriendsList(){
+  const [friends, setFriends] = React.useState([]);
+  React.useEffect(() => {
+    const me = __auth.currentUser;
+    if(!me) return;
+    const ref = __db.collection('friends').doc(me.uid).collection('list').orderBy('createdAt','desc');
+    const unsub = ref.onSnapshot(snap => setFriends(snap.docs.map(d=>({id:d.id,...d.data()}))));
+    return () => unsub();
+  }, []);
+  return friends;
+}
+
+/* ---------- Minimal UI React components for integration ----------
+   - FriendSearch: input assignedId -> send request
+   - RequestsPanel: show incoming/outgoing with actions
+   - FriendsPanel: show current friends with Unfriend button
+   - These are small and can be dropped into your existing UI layout.
+*/
+
+function FriendSearch(){ 
+  const [assignedId, setAssignedId] = React.useState('');
+  const [msg, setMsg] = React.useState('');
+  const onSend = async () => {
+    try {
+      setMsg('Sending…');
+      await sendFriendRequestByAssignedId(assignedId);
+      setMsg('Request sent ✅');
+      setAssignedId('');
+    } catch(e) {
+      setMsg('Error: ' + (e.message || e));
+    }
+    setTimeout(()=>setMsg(''), 3500);
+  };
+  return (
+    <div className="p-2">
+      <div className="flex gap-2 items-center">
+        <input value={assignedId} onChange={e=>setAssignedId(e.target.value)} placeholder="Enter assigned id (e.g. sc_moyeed_xxx)" className="px-3 py-2 rounded border w-full" />
+        <button onClick={onSend} className="px-3 py-2 bg-blue-500 text-white rounded">Send</button>
+      </div>
+      {msg && <div className="text-sm mt-2">{msg}</div>}
+    </div>
+  );
+}
+
+function RequestsPanel(){
+  const incoming = useIncomingRequests();
+  const outgoing = useOutgoingRequests();
+  const [busyId, setBusyId] = React.useState(null);
+
+  return (
+    <div className="p-2 space-y-4">
+      <div>
+        <div className="font-semibold mb-2">Incoming Requests</div>
+        {incoming.length === 0 && <div className="text-sm text-slate-400">No incoming requests</div>}
+        {incoming.map(r => (
+          <div key={r.id} className="flex items-center justify-between gap-2 p-2 border rounded">
+            <div>
+              <div className="font-medium">{r.fromDisplayName || r.from}</div>
+              <div className="text-xs text-slate-500">sent you a request</div>
+            </div>
+            <div className="flex gap-2">
+              <button disabled={busyId===r.id} onClick={async ()=>{ setBusyId(r.id); try{ await acceptFriendRequest(r.id);}catch(e){alert(e.message)} setBusyId(null); }} className="px-3 py-1 rounded bg-green-500 text-white">Accept</button>
+              <button disabled={busyId===r.id} onClick={async ()=>{ setBusyId(r.id); try{ await rejectFriendRequest(r.id);}catch(e){alert(e.message)} setBusyId(null); }} className="px-3 py-1 rounded bg-red-500 text-white">Reject</button>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div>
+        <div className="font-semibold mb-2">Outgoing Requests</div>
+        {outgoing.length === 0 && <div className="text-sm text-slate-400">No outgoing requests</div>}
+        {outgoing.map(r => (
+          <div key={r.id} className="flex items-center justify-between gap-2 p-2 border rounded">
+            <div>
+              <div className="font-medium">{r.toDisplayName || r.to}</div>
+              <div className="text-xs text-slate-500">request pending</div>
+            </div>
+            <div>
+              <button disabled={busyId===r.id} onClick={async ()=>{ setBusyId(r.id); try{ await cancelFriendRequest(r.id);}catch(e){alert(e.message)} setBusyId(null); }} className="px-3 py-1 rounded bg-gray-300">Cancel</button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function FriendsPanel(){
+  const friends = useFriendsList();
+  const [busy, setBusy] = React.useState(null);
+
+  return (
+    <div className="p-2">
+      <div className="font-semibold mb-3">Friends</div>
+      {friends.length === 0 && <div className="text-sm text-slate-400">No friends yet</div>}
+      <div className="space-y-2">
+        {friends.map(f => (
+          <div key={f.id} className="flex items-center justify-between gap-2 p-2 border rounded">
+            <div className="flex items-center gap-3">
+              <img src={f.photoURL || 'https://via.placeholder.com/40'} className="w-10 h-10 rounded-full object-cover" alt="" />
+              <div>
+                <div className="font-medium">{f.displayName || f.id}</div>
+                <div className="text-xs text-slate-500">{f.uid || f.id}</div>
+              </div>
+            </div>
+            <div>
+              <button disabled={busy===f.id} onClick={async ()=>{ setBusy(f.id); try{ await unfriend(f.id);}catch(e){ alert(e.message)} setBusy(null); }} className="px-3 py-1 rounded bg-red-500 text-white">Unfriend</button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ---------- USAGE: drop these components into your app UI ---------- */
+/* Example insertion points (React): 
+   <FriendSearch />
+   <RequestsPanel />
+   <FriendsPanel />
+   Put them in the side-bar or profile modal as required.
+*/
+
+window.__friendAPI = {
+  sendFriendRequestByAssignedId,
+  cancelFriendRequest,
+  acceptFriendRequest,
+  rejectFriendRequest,
+  unfriend,
+  getProfileByAssignedId
+};
+/* -------------------------------------------------------------------------------- */
+
+    const { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } = React;
+
+    function useDarkMode(){
+      const get=()=>localStorage.getItem('theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');
+      const [theme,setTheme]=useState(get());
+      useEffect(()=>{
+        localStorage.setItem('theme',theme);
+        const r=document.documentElement;
+        if(theme==='dark') r.classList.add('dark');
+        else r.classList.remove('dark');
+        document.body.style.backgroundColor = theme==='dark' ? '#0f172a' : '#f3f4f6';
+        document.body.style.color = theme==='dark' ? '#e5e7eb' : '#111827';
+      },[theme]);
+      return {theme, toggle:()=>setTheme(t=>t==='dark'?'light':'dark')};
+    }
+    
+    // Custom hook for the typing effect
+    const useTypingEffect = (text = "", speed = 50, startDelay = 500) => {
+        const [displayedText, setDisplayedText] = useState("");
+
+        useEffect(() => {
+            setDisplayedText(""); // Reset on new text
+            const timeout = setTimeout(() => {
+                let i = 0;
+                const intervalId = setInterval(() => {
+                    if (i < text.length) {
+                        setDisplayedText(prev => prev + text.charAt(i));
+                        i++;
+                    } else {
+                        clearInterval(intervalId);
+                    }
+                }, speed);
+                return () => clearInterval(intervalId);
+            }, startDelay);
+            return () => clearTimeout(timeout);
+        }, [text, speed, startDelay]);
+
+        return displayedText;
+    };
+
+   // Replace the existing CoolerLoadingScreen implementation with this text-only, typing-style animation:
+const CoolerLoadingScreen = () => {
+  const tips = [
+    "Connecting securely…",
+    "Initializing end-to-end encryption…",
+    "Preparing private session…",
+    "Establishing a peer-to-peer path…",
+    "Almost ready…"
+  ];
+  const [idx, setIdx] = useState(0);
+  const [display, setDisplay] = useState("");
+
+  useEffect(() => {
+    let char = 0;
+    setDisplay("");
+    const interval = setInterval(() => {
+      if (char < tips[idx].length) {
+        setDisplay(prev => prev + tips[idx][char]);
+        char++;
+      } else {
+        clearInterval(interval);
+        setTimeout(() => setIdx(i => (i + 1) % tips.length), 900);
+      }
+    }, 35);
+    return () => clearInterval(interval);
+  }, [idx]);
+
+  return (
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900 text-white p-4">
+      <div className="text-center font-mono text-lg">
+        {display}
+        <span className="inline-block ml-1 animate-pulse">|</span>
+      </div>
+    </div>
+  );
+};
+
+    const ThemeToggle=({theme,onToggle})=>(
+      <button onClick={onToggle} className="rounded-lg px-3 py-2 border transition bg-white/10 border-white/20 text-white hover:bg-white/20">
+        {theme==='dark'?'☀️ Light':'🌙 Dark'}
+      </button>
+    );
+
+    const isMobile = /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+    const pairChatId=(a,b)=>[a,b].sort().join('_');
+
+    async function copyText(text){
+      try{
+        if(navigator.clipboard && (location.protocol==='https:' || ['localhost','127.0.0.1'].includes(location.hostname))){
+          await navigator.clipboard.writeText(text);
+          return true;
+        }
+      }catch{}
+      try{
+        const ta=document.createElement('textarea');
+        ta.value=text;
+        ta.style.position='fixed';
+        ta.style.left='-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok=document.execCommand('copy');
+        document.body.removeChild(ta);
+        return ok;
+      }catch{
+        return false;
+      }
+    }
+
+    async function assignedIdFromEmail(email){
+      const e=(email||'').trim().toLowerCase();
+      const local=(e.split('@')[0]||'user').replace(/[^a-z0-9]/gi,'').slice(0,12)||'user';
+      try{
+        const buf=await crypto.subtle.digest('SHA-256', new TextEncoder().encode(e));
+        const hex=[...new Uint8Array(buf)].map(b=>b.toString(16).padStart(2,'0')).join('');
+        return `sc_${local}_${hex.slice(0,6)}`;
+      }catch{
+        let h=0;
+        for(let i=0;i<e.length;i++) h=(h*31+e.charCodeAt(i))>>>0;
+        return `sc_${local}_${h.toString(36).slice(0,6)}`;
+      }
+    }
+
+    const XOR='secure_chat_key_2024';
+    
+    const enc = (str) => {
+        try {
+            const textEncoder = new TextEncoder();
+            const utf8Bytes = textEncoder.encode(str);
+            const encryptedBytes = new Uint8Array(utf8Bytes.length);
+            for (let i = 0; i < utf8Bytes.length; i++) {
+                encryptedBytes[i] = utf8Bytes[i] ^ XOR.charCodeAt(i % XOR.length);
+            }
+            return btoa(String.fromCharCode.apply(null, encryptedBytes));
+        } catch (e) {
+            console.error("Encryption failed:", e);
+            return str;
+        }
+    };
+
+    const dec = (base64Str) => {
+        try {
+            const encryptedBytes = new Uint8Array(atob(base64Str).split('').map(c => c.charCodeAt(0)));
+            const decryptedBytes = new Uint8Array(encryptedBytes.length);
+            for (let i = 0; i < encryptedBytes.length; i++) {
+                decryptedBytes[i] = encryptedBytes[i] ^ XOR.charCodeAt(i % XOR.length);
+            }
+            const textDecoder = new TextDecoder();
+            return textDecoder.decode(decryptedBytes);
+        } catch (e) {
+            return base64Str;
+        }
+    };
+    
+    function formatFileSize(bytes, si = false, dp = 1) {
+      const thresh = si ? 1000 : 1024;
+      if (Math.abs(bytes) < thresh) return bytes + ' B';
+      const units = si ? ['kB', 'MB', 'GB', 'TB', 'PB', 'EB', 'ZB', 'YB'] : ['KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB', 'ZiB', 'YiB'];
+      let u = -1;
+      const r = 10 ** dp;
+      do { bytes /= thresh; ++u; } while (Math.round(Math.abs(bytes) * r) / r >= thresh && u < units.length - 1);
+      return bytes.toFixed(dp) + ' ' + units[u];
+    }
+    
+    async function uploadToCloudinary(file) {
+      const formData = new FormData();
+      formData.append('file', file);
+      formData.append('upload_preset', cloudinaryConfig.uploadPreset);
+      const res = await fetch(`https://api.cloudinary.com/v1_1/${cloudinaryConfig.cloudName}/raw/upload`, {
+        method: 'POST',
+        body: formData
+      });
+      const data = await res.json();
+      if (data.secure_url) {
+        return data.secure_url;
+      } else {
+        throw new Error(data.error?.message || 'Cloudinary upload failed');
+      }
+    }
+
+    async function ensureUserDocOnce(u, nameMaybe){
+      const ref=__db.collection('users').doc(u.uid);
+      const displayName=(nameMaybe&&nameMaybe.trim())||u.displayName||(u.email&&u.email.split('@')[0])||'User';
+      try {
+        const assignedId = await __db.runTransaction(async tx=>{
+          const snap=await tx.get(ref);
+          let assignedId = snap.exists && snap.data().assignedId ? snap.data().assignedId : null;
+          if(!assignedId){
+            assignedId = await assignedIdFromEmail(u.email||'');
+            tx.set(ref,{
+              uid:u.uid,
+              email:u.email||'',
+              displayName,
+              assignedId,
+              photoURL:u.photoURL||'',
+              online:true,
+              createdAt:snap.exists?(snap.data().createdAt||__serverTimestamp()):__serverTimestamp(),
+              updatedAt:__serverTimestamp()
+            },{merge:true});
+          } else {
+            tx.update(ref,{
+              displayName,
+              photoURL:u.photoURL||'',
+              online:true,
+              updatedAt:__serverTimestamp()
+            });
+          }
+          return assignedId;
+        });
+
+        try{
+          await __db.collection('profiles').doc(assignedId).set({
+            assignedId:assignedId,
+            uid:u.uid,
+            displayName,
+            email:u.email||'',
+            photoURL: u.photoURL || '',
+            updatedAt:__serverTimestamp()
+          },{merge:true});
+        }catch(e){
+          console.warn('`profiles` index write failed.', e);
+        }
+
+        if(u.displayName!==displayName){
+          try{ await u.updateProfile({displayName}); }catch{}
+        }
+        return assignedId;
+      } catch(err) {
+        console.error('ensureUserDocOnce failed:', err);
+        throw new Error('Database permissions error. Check Firestore Security Rules for users/profiles.');
+      }
+    }
+
+    async function setOffline(uid){
+      try{
+        await __db.collection('users').doc(uid).set({online:false,updatedAt:__serverTimestamp()},{merge:true});
+      }catch(e){
+        console.warn('`setOffline` failed.', e);
+      }
+    }
+
+    const Navbar=({user, onLogout, onOpenProfile, theme, onToggleTheme})=>(
+      <nav className="bg-gradient-to-r from-blue-600 to-purple-600 text-white shadow">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 flex items-center justify-between">
+          <div className="font-bold text-xl flex items-center gap-2">💬 SecureChat</div>
+          <div className="flex items-center gap-4">
+            <ThemeToggle theme={theme} onToggle={onToggleTheme}/>
+            <button onClick={onLogout} className="bg-white/90 text-purple-700 px-3 py-1 rounded hover:bg-white">Logout</button>
+            <button onClick={onOpenProfile} className="h-9 w-9 rounded-full bg-white/20 flex items-center justify-center hover:bg-white/30 transition">
+              {user?.photoURL ? (
+                <img src={user.photoURL} alt="Profile" className="h-full w-full rounded-full object-cover" />
+              ) : (
+                <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5 text-white" viewBox="0 0 20 20" fill="currentColor"><path fillRule="evenodd" d="M10 9a3 3 0 100-6 3 3 0 000 6zm-7 9a7 7 0 1114 0H3z" clipRule="evenodd" /></svg>
+              )}
+            </button>
+          </div>
+        </div>
+      </nav>
+    );
+    
+    const ProfileModal = ({ open, onClose, user, displayName, setDisplayName, assignedId, saveProfile, saving, copyMyId, msg, uploading, onImageUpload }) => {
+      const fileInputRef = useRef(null);
+      if (!open) return null;
+      return (
+        <div className="fixed inset-0 z-[60] bg-black/40 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-white dark:bg-slate-800 dark:text-gray-100 rounded-2xl shadow-2xl border dark:border-slate-700">
+            <div className="px-6 py-4 border-b dark:border-slate-700 flex items-center justify-between">
+              <h2 className="text-xl font-semibold">Your Profile</h2>
+              <button onClick={onClose} className="p-2 rounded-full text-gray-500 hover:bg-gray-100 dark:hover:bg-slate-700">✕</button>
+            </div>
+            <div className="p-6">
+              {msg && <div className={`text-sm mb-4 px-3 py-2 rounded-lg ${msg.startsWith('⚠️') || msg.startsWith('Error') ? 'bg-red-500/10 text-red-500' : 'bg-blue-500/10 text-blue-500'}`}>{msg.replace('⚠️ ','')}</div>}
+              <div className="flex flex-col sm:flex-row gap-6 items-start">
+                <div className="flex-shrink-0 flex flex-col items-center gap-2 w-full sm:w-auto mx-auto">
+                  <div className="relative h-24 w-24">
+                    <div className="h-full w-full rounded-full bg-slate-200 dark:bg-slate-700 flex items-center justify-center text-slate-500 overflow-hidden">
+                      {user.photoURL ? (
+                        <img src={user.photoURL} alt="Profile" className="h-full w-full rounded-full object-cover" />
+                      ) : (
+                        <svg xmlns="http://www.w3.org/2000/svg" className="h-12 w-12" viewBox="0 0 20 20" fill="currentColor"><path fillRule="evenodd" d="M10 9a3 3 0 100-6 3 3 0 000 6zm-7 9a7 7 0 1114 0H3z" clipRule="evenodd" /></svg>
+                      )}
+                    </div>
+                    {uploading && (
+                        <div className="absolute inset-0 bg-black/60 rounded-full flex items-center justify-center text-white text-xs font-bold">Uploading...</div>
+                    )}
+                  </div>
+                  <input type="file" ref={fileInputRef} onChange={e => e.target.files[0] && onImageUpload(e.target.files[0])} accept="image/png, image/jpeg, image/gif" className="hidden" />
+                  <button 
+                    onClick={() => fileInputRef.current.click()} 
+                    disabled={uploading}
+                    className="w-full sm:w-auto px-3 py-1.5 text-sm rounded-lg border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-800 hover:bg-gray-50 dark:hover:bg-slate-700 disabled:opacity-50 transition"
+                  >
+                    Change Photo
+                  </button>
+                </div>
+                <div className="flex-1 w-full space-y-4">
+                  <div className="text-gray-600 dark:text-gray-300 break-all"><span className="font-semibold">Email:</span> {user.email}</div>
+                  <div>
+                    <div className="text-gray-600 dark:text-gray-300 font-semibold mb-1">Name</div>
+                    <div className="flex gap-2">
+                      <input value={displayName} onChange={e=>setDisplayName(e.target.value)} placeholder="Your full name" className="flex-1 border border-gray-300 dark:border-slate-700 dark:bg-slate-900 dark:text-gray-100 rounded-lg px-3 py-2 outline-none focus:ring-2 focus:ring-blue-500"/>
+                      <button onClick={saveProfile} disabled={saving||!displayName.trim()} className="px-4 py-2 rounded-lg bg-blue-500 text-white hover:bg-blue-600 disabled:opacity-60">
+                        {saving ? 'Saving…' : (assignedId ? 'Save' : 'Save & Generate ID')}
+                      </button>
+                    </div>
+                  </div>
+                   <div>
+                    <div className="text-gray-600 dark:text-gray-300 font-semibold mb-1">Assigned ID</div>
+                    <div className="inline-flex items-center gap-2 bg-gray-100 dark:bg-slate-700 rounded-lg p-1">
+                      <code className="px-2 py-1 text-sm">{assignedId || '— not yet generated —'}</code>
+                      {assignedId && <button onClick={copyMyId} className="px-3 py-1 rounded-md border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-800 hover:bg-gray-50 dark:hover:bg-slate-900 text-xs">Copy</button>}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    };
+
+    // Message Context Menu Component
+    const MessageMenu = ({ message, own, position, onClose, onUnsend, onCopy }) => {
+        const menuRef = useRef(null);
+        
+        const style = useMemo(() => {
+            const menuWidth = 120;
+            const menuHeight = 80;
+            let { x, y } = position;
+
+            if (x + menuWidth > window.innerWidth) {
+                x = window.innerWidth - menuWidth - 16;
+            }
+            if (y + menuHeight > window.innerHeight) {
+                y = window.innerHeight - menuHeight - 16;
+            }
+            return { top: `${y}px`, left: `${x}px` };
+        }, [position]);
+
+        return (
+            <div className="fixed inset-0 z-40" onClick={onClose}>
+                <div 
+                    ref={menuRef}
+                    style={style}
+                    className="absolute w-32 bg-white dark:bg-slate-700 rounded-lg shadow-xl border border-slate-200 dark:border-slate-600 text-sm animate-pop-in"
+                    onClick={e => e.stopPropagation()}
+                >
+                    <ul className="p-1">
+                        <li 
+                            onClick={onCopy}
+                            className="px-3 py-1.5 rounded-md hover:bg-slate-100 dark:hover:bg-slate-600 cursor-pointer flex items-center gap-2">
+                            <span>📄</span> Copy
+                        </li>
+                        {own && (
+                             <li 
+                                onClick={onUnsend}
+                                className="px-3 py-1.5 rounded-md hover:bg-red-500/10 text-red-500 cursor-pointer flex items-center gap-2">
+                                <span>🗑️</span> Unsend
+                            </li>
+                        )}
+                    </ul>
+                </div>
+            </div>
+        );
+    };
+
+    const MessageBubble = ({ message, own, onOpenMenu }) => {
+      const t = message.timestamp?.toDate ? message.timestamp.toDate() : (message.timestamp || new Date());
+      const time = new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+      const handleBubbleClick = (e) => {
+        if (message.text && onOpenMenu) {
+            e.preventDefault();
+            onOpenMenu(message, e);
+        }
+      };
+
+      const renderContent = () => {
+        if (message.text) {
+          return <div className="whitespace-pre-wrap break-words">{dec(message.text)}</div>;
+        }
+        if (message.gifUrl) {
+          return <img src={message.gifUrl} className="max-w-xs rounded-lg" alt="GIF" />;
+        }
+        if (message.stickerUrl) {
+          return <img src={message.stickerUrl} className="w-32 h-32" alt="Sticker" />;
+        }
+        if (message.voiceUrl) {
+            return (
+                <audio controls src={message.voiceUrl} className="w-full h-10">
+                    Your browser does not support the audio element.
+                </audio>
+            );
+        }
+        if (message.fileInfo) {
+          const { url, name, size, type } = message.fileInfo;
+          if (type.startsWith('image/')) {
+            return <a href={url} target="_blank" rel="noopener noreferrer"><img src={url} className="max-w-xs rounded-lg shadow-md" alt={name} /></a>;
+          }
+          if (type.startsWith('video/')) {
+            return <video src={url} controls className="max-w-xs rounded-lg shadow-md" />;
+          }
+          if (type.startsWith('audio/')) {
+            return <audio src={url} controls className="w-full" />;
+          }
+          return (
+            <a href={url} target="_blank" rel="noopener noreferrer" className="flex items-center gap-3 p-2 bg-slate-500/10 rounded-lg hover:bg-slate-500/20">
+              <svg xmlns="http://www.w3.org/2000/svg" className="h-8 w-8 text-slate-500" viewBox="0 0 20 20" fill="currentColor"><path fillRule="evenodd" d="M4 4a2 2 0 012-2h4.586A2 2 0 0112 2.586L15.414 6A2 2 0 0116 7.414V16a2 2 0 01-2 2H6a2 2 0 01-2-2V4zm2 6a1 1 0 011-1h6a1 1 0 110 2H7a1 1 0 01-1-1zm1 3a1 1 0 100 2h6a1 1 0 100-2H7z" clipRule="evenodd" /></svg>
+              <div>
+                <div className="font-medium break-all">{name}</div>
+                <div className="text-xs text-slate-400">{formatFileSize(size)}</div>
+              </div>
+            </a>
+          );
+        }
+        return <div className="text-xs italic text-slate-400">[Unsupported message type]</div>;
+      };
+
+      return (
+        <div className={`flex ${own ? 'justify-end' : 'justify-start'} mb-3 group`}>
+          <div 
+            className={`max-w-[75%] px-3 py-2 rounded-2xl shadow ${message.text ? 'cursor-pointer' : ''} ${own ? 'bg-blue-500 text-white rounded-br-none' : 'bg-gray-200 text-gray-800 rounded-bl-none dark:bg-slate-700 dark:text-gray-200'}`}
+            onClick={handleBubbleClick}
+           >
+            {!own && <div className="text-xs opacity-70 mb-1">{message.senderName}</div>}
+            {renderContent()}
+            <div className={`text-[10px] mt-1 text-right flex items-center justify-end gap-1 ${own ? 'text-blue-100' : 'text-gray-500 dark:text-slate-400'}`}>
+              <span>{time}</span>
+              {own && <span className="opacity-75">✓</span>}
+            </div>
+          </div>
+        </div>
+      );
+    };
+    
+    const ChatInput = ({ onSendMessage, disabled }) => {
+      const [text, setText] = useState('');
+      const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+      const [showGifStickerPicker, setShowGifStickerPicker] = useState(false);
+      const [isRecording, setIsRecording] = useState(false);
+      const [recordingTime, setRecordingTime] = useState(0);
+
+      const textInputRef = useRef(null);
+      const emojiPickerRef = useRef(null);
+      const mediaRecorderRef = useRef(null);
+      const recordingIntervalRef = useRef(null);
+      const fileInputRef = useRef(null);
+      
+      useEffect(() => {
+        const picker = emojiPickerRef.current;
+        if (picker) {
+          const handleEmoji = (event) => {
+            const input = textInputRef.current;
+            if (!input) return;
+            const { unicode } = event.detail;
+            const start = input.selectionStart;
+            const end = input.selectionEnd;
+            const newText = text.substring(0, start) + unicode + text.substring(end);
+            setText(newText);
+            setTimeout(() => {
+              input.focus();
+              input.setSelectionRange(start + unicode.length, start + unicode.length);
+            }, 0);
+          };
+          picker.addEventListener('emoji-click', handleEmoji);
+          return () => picker.removeEventListener('emoji-click', handleEmoji);
+        }
+      }, [showEmojiPicker, text]);
+
+      const handleSend = (e) => {
+        e?.preventDefault();
+        if (!text.trim() || disabled) return;
+        onSendMessage({ type: 'text', text: text.trim() });
+        setText('');
+        textInputRef.current?.focus();
+      };
+
+      const handleFileSelect = async (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        onSendMessage({ type: 'file', file });
+        e.target.value = null;
+      };
+      
+      const startRecording = async () => {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          mediaRecorderRef.current = new MediaRecorder(stream);
+          const chunks = [];
+          mediaRecorderRef.current.ondataavailable = e => chunks.push(e.data);
+          mediaRecorderRef.current.onstop = async () => {
+            const blob = new Blob(chunks, { type: 'audio/webm' });
+            onSendMessage({ type: 'voice', voice: blob, duration: recordingTime });
+            stream.getTracks().forEach(track => track.stop());
+          };
+          mediaRecorderRef.current.start();
+          setIsRecording(true);
+          setRecordingTime(0);
+          recordingIntervalRef.current = setInterval(() => {
+            setRecordingTime(prev => prev + 1);
+          }, 1000);
+        } catch (err) {
+          console.error("Audio recording failed:", err);
+          alert("Could not start recording. Please grant microphone permission.");
+        }
+      };
+    
+      const stopRecording = () => {
+        mediaRecorderRef.current?.stop();
+        clearInterval(recordingIntervalRef.current);
+        setIsRecording(false);
+        setRecordingTime(0);
+      };
+
+      return (
+        <div className="relative border-t border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-2 sm:p-4">
+          {showGifStickerPicker && <GifStickerPicker onSelect={onSendMessage} onClose={() => setShowGifStickerPicker(false)} />}
+          {showEmojiPicker && (
+            <div className="absolute bottom-full right-0 mb-2 z-20">
+               <button onClick={() => setShowEmojiPicker(false)} className="absolute top-2 right-2 z-30 p-1 rounded-full bg-gray-200/50 hover:bg-gray-300/80 text-gray-700">✕</button>
+               <emoji-picker ref={emojiPickerRef} className="light"></emoji-picker>
+            </div>
+          )}
+          <div className="flex items-end gap-2">
+              <input type="file" ref={fileInputRef} onChange={handleFileSelect} className="hidden" />
+              <button onClick={() => fileInputRef.current.click()} className="flex-shrink-0 h-10 w-10 grid place-items-center rounded-full text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-700">📎</button>
+            <div className="relative flex-1">
+              <textarea
+                ref={textInputRef}
+                value={text}
+                onChange={e => setText(e.target.value)}
+                onKeyDown={e => e.key === 'Enter' && !e.shiftKey && handleSend(e)}
+                placeholder="Type your message..."
+                disabled={disabled || isRecording}
+                className="w-full bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-700 border rounded-2xl px-4 py-2 pr-10 resize-none outline-none focus:ring-2 focus:ring-blue-500"
+                rows="1"
+                style={{maxHeight: '100px'}}
+                onInput={e => {
+                  e.target.style.height = 'auto';
+                  e.target.style.height = (e.target.scrollHeight) + 'px';
+                }}
+              />
+              <button onClick={() => setShowEmojiPicker(p => !p)} className="absolute right-2 top-1/2 -translate-y-1/2 h-8 w-8 grid place-items-center rounded-full text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-700">🙂</button>
+            </div>
+            <button onClick={() => setShowGifStickerPicker(p => !p)} className="flex-shrink-0 h-10 w-10 grid place-items-center rounded-full text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-700 font-bold">GIF</button>
+            
+            {text.trim() === '' ? (
+              isRecording ? (
+                <button onMouseUp={stopRecording} className="flex-shrink-0 h-10 px-3 flex items-center gap-2 rounded-full bg-red-500 text-white">
+                  <div className="h-2 w-2 bg-white rounded-full animate-pulse"></div>
+                  {Math.floor(recordingTime/60)}:{String(recordingTime%60).padStart(2,'0')}
+                </button>
+              ) : (
+                <button onMouseDown={startRecording} className="flex-shrink-0 h-10 w-10 grid place-items-center rounded-full bg-blue-500 text-white disabled:bg-gray-400">🎤</button>
+              )
+            ) : (
+              <button onClick={handleSend} disabled={!text.trim() || disabled} className="flex-shrink-0 h-10 w-10 grid place-items-center rounded-full bg-blue-500 text-white disabled:bg-gray-400">
+                <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" viewBox="0 0 20 20" fill="currentColor"><path d="M10.894 2.553a1 1 0 00-1.788 0l-7 14a1 1 0 001.169 1.409l5-1.429A1 1 0 009 15.571V11a1 1 0 112 0v4.571a1 1 0 00.725.962l5 1.428a1 1 0 001.17-1.408l-7-14z" /></svg>
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    };
+
+    const GifStickerPicker = ({ onSelect, onClose }) => {
+      const [tab, setTab] = useState('gifs');
+      const [searchTerm, setSearchTerm] = useState('');
+      const [items, setItems] = useState([]);
+      const [loading, setLoading] = useState(true);
+
+      const STICKERS = useMemo(() => [
+        { id: 'kermit', url: 'https://media.tenor.com/E92iM8252IAAAAAi/kermit-the-frog-kermit.gif' },
+        { id: 'spongebob', url: 'https://media.tenor.com/0WkMU_1b3FkAAAAi/spongebob-spongebob-squarepants.gif' },
+        { id: 'thumbsup', url: 'https://media.tenor.com/Q28CB1wP0NAAAAAi/thumbs-up-spongebob.gif' },
+        { id: 'elmo', url: 'https://media.tenor.com/C5Y43gG8qFkAAAAi/elmo-shrug.gif' },
+        { id: 'dance', url: 'https://media.tenor.com/39A8O35x-lIAAAAi/dance-happy.gif' },
+        { id: 'minions', url: 'https://media.tenor.com/7s213jb3dJ4AAAAi/minions-cheer.gif' }
+      ], []);
+      
+      const fetchGifs = useCallback(async (query) => {
+          if (tenorConfig.apiKey === "YOUR_TENOR_API_KEY") {
+              setItems([{id: 'error', error: 'Please add a Tenor API Key to enable GIFs.'}]);
+              setLoading(false);
+              return;
+          }
+          setLoading(true);
+          const url = query 
+            ? `https://tenor.googleapis.com/v2/search?q=${query}&key=${tenorConfig.apiKey}&client_key=${tenorConfig.clientKey}&limit=20`
+            : `https://tenor.googleapis.com/v2/featured?key=${tenorConfig.apiKey}&client_key=${tenorConfig.clientKey}&limit=20`;
+          
+          try {
+            const res = await fetch(url);
+            const { results } = await res.json();
+            setItems(results || []);
+          } catch (e) { 
+              console.error(e); 
+              setItems([{id: 'error', error: 'Could not fetch GIFs.'}]);
+          }
+          setLoading(false);
+      }, []);
+      
+      const handleTabChange = (newTab) => {
+          if (tab === newTab) return;
+          setSearchTerm('');
+          setItems([]);
+          setLoading(true);
+          setTab(newTab);
+      };
+
+      useEffect(() => {
+        if (tab === 'stickers') {
+          setItems(STICKERS);
+          setLoading(false);
+        } else {
+            const handler = setTimeout(() => {
+                fetchGifs(searchTerm);
+            }, searchTerm ? 500 : 0);
+            return () => clearTimeout(handler);
+        }
+      }, [tab, searchTerm, fetchGifs, STICKERS]);
+      
+      return (
+        <div className="absolute bottom-full left-0 right-0 z-20 bg-white dark:bg-slate-800 border-t border-b border-gray-200 dark:border-slate-700 shadow-lg rounded-t-lg h-96 flex flex-col">
+          <div className="flex-shrink-0 p-2 flex items-center justify-between border-b dark:border-slate-700">
+              <div className="flex gap-1">
+                  <button onClick={() => handleTabChange('gifs')} className={`px-3 py-1 rounded-md text-sm ${tab==='gifs'?'bg-blue-500 text-white':'hover:bg-gray-100 dark:hover:bg-slate-700'}`}>GIFs</button>
+                  <button onClick={() => handleTabChange('stickers')} className={`px-3 py-1 rounded-md text-sm ${tab==='stickers'?'bg-blue-500 text-white':'hover:bg-gray-100 dark:hover:bg-slate-700'}`}>Stickers</button>
+              </div>
+              <button onClick={onClose} className="p-2 rounded-full hover:bg-gray-100 dark:hover:bg-slate-700 text-gray-600 dark:text-gray-300">✕</button>
+          </div>
+          {tab === 'gifs' && (
+              <div className="p-2 border-b dark:border-slate-700">
+                  <input value={searchTerm} onChange={e=>setSearchTerm(e.target.value)} placeholder="Search for GIFs" className="w-full px-3 py-1.5 bg-gray-100 dark:bg-slate-900 border rounded-lg"/>
+              </div>
+          )}
+          <div className="flex-1 overflow-y-auto p-2">
+              <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
+                  {loading && <div className="col-span-full text-center p-4">Loading...</div>}
+                  
+                  {!loading && tab === 'gifs' && items.map(item => (
+                      item.error ? 
+                          <div key="error" className="col-span-full text-center text-red-500 p-4">{item.error}</div> :
+                          <img key={item.id} 
+                               src={item.media_formats.tinygif.url} 
+                               onClick={() => { onSelect({ type: 'gif', gifUrl: item.media_formats.gif.url }); onClose(); }} 
+                               className="w-full h-auto object-cover rounded cursor-pointer hover:ring-2 ring-blue-500"/>
+                  ))}
+                  
+                  {!loading && tab === 'stickers' && items.map(item => (
+                      <img key={item.id} 
+                           src={item.url} 
+                           onClick={() => { onSelect({ type: 'sticker', stickerUrl: item.url }); onClose(); }} 
+                           className="w-full h-auto object-cover rounded cursor-pointer hover:ring-2 ring-blue-500"/>
+                  ))}
+              </div>
+          </div>
+        </div>
+      );
+    };
+
+    // Draggable and Resizable Window Hook
+    function useDraggableResizable(initialPos = { x: 100, y: 100, width: 800, height: 600 }) {
+      const [position, setPosition] = useState(initialPos);
+      const [isDragging, setIsDragging] = useState(false);
+      const [isResizing, setIsResizing] = useState(false);
+      const [dragStart, setDragStart] = useState({ x: 0, y: 0 });
+      const windowRef = useRef(null);
+
+      const handleMouseDown = useCallback((e) => {
+        if (e.target.classList.contains('call-window-header')) {
+          setIsDragging(true);
+          setDragStart({ x: e.clientX - position.x, y: e.clientY - position.y });
+        }
+      }, [position]);
+
+      const handleResizeStart = useCallback((e) => {
+        e.stopPropagation();
+        setIsResizing(true);
+        setDragStart({ x: e.clientX, y: e.clientY });
+      }, []);
+
+      const handleMouseMove = useCallback((e) => {
+        if (isDragging) {
+          setPosition(prev => ({
+            ...prev,
+            x: e.clientX - dragStart.x,
+            y: e.clientY - dragStart.y
+          }));
+        } else if (isResizing) {
+          const deltaX = e.clientX - dragStart.x;
+          const deltaY = e.clientY - dragStart.y;
+          setPosition(prev => ({
+            ...prev,
+            width: Math.max(400, prev.width + deltaX),
+            height: Math.max(300, prev.height + deltaY)
+          }));
+          setDragStart({ x: e.clientX, y: e.clientY });
+        }
+      }, [isDragging, isResizing, dragStart]);
+
+      const handleMouseUp = useCallback(() => {
+        setIsDragging(false);
+        setIsResizing(false);
+      }, []);
+
+      useEffect(() => {
+        if (isDragging || isResizing) {
+          document.addEventListener('mousemove', handleMouseMove);
+          document.addEventListener('mouseup', handleMouseUp);
+          return () => {
+            document.removeEventListener('mousemove', handleMouseMove);
+            document.removeEventListener('mouseup', handleMouseUp);
+          };
+        }
+      }, [isDragging, isResizing, handleMouseMove, handleMouseUp]);
+
+      return { position, windowRef, handleMouseDown, handleResizeStart };
+    }
+
+    // Canvas Drawing Component for Study Mode
+    const DrawingCanvas = ({ onSave }) => {
+      const canvasRef = useRef(null);
+      const [isDrawing, setIsDrawing] = useState(false);
+      const [tool, setTool] = useState('pen');
+      const [color, setColor] = useState('#000000');
+      const [lineWidth, setLineWidth] = useState(2);
+      const [history, setHistory] = useState([]);
+      const [historyStep, setHistoryStep] = useState(0);
+
+      useEffect(() => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        saveToHistory();
+      }, []);
+
+      const saveToHistory = () => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const dataUrl = canvas.toDataURL();
+        setHistory(prev => [...prev.slice(0, historyStep + 1), dataUrl]);
+        setHistoryStep(prev => prev + 1);
+      };
+
+      const startDrawing = (e) => {
+        const canvas = canvasRef.current;
+        const rect = canvas.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+        const ctx = canvas.getContext('2d');
+        
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        setIsDrawing(true);
+      };
+
+      const draw = (e) => {
+        if (!isDrawing) return;
+        const canvas = canvasRef.current;
+        const rect = canvas.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+        const ctx = canvas.getContext('2d');
+
+        if (tool === 'eraser') {
+          ctx.globalCompositeOperation = 'destination-out';
+          ctx.lineWidth = lineWidth * 3;
+        } else {
+          ctx.globalCompositeOperation = 'source-over';
+          ctx.lineWidth = lineWidth;
+          ctx.strokeStyle = color;
+        }
+
+        if (tool === 'highlighter') {
+          ctx.globalAlpha = 0.3;
+          ctx.lineWidth = lineWidth * 4;
+        } else {
+          ctx.globalAlpha = 1;
+        }
+
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.lineTo(x, y);
+        ctx.stroke();
+      };
+
+      const stopDrawing = () => {
+        if (isDrawing) {
+          setIsDrawing(false);
+          saveToHistory();
+        }
+      };
+
+      const undo = () => {
+        if (historyStep > 0) {
+          const canvas = canvasRef.current;
+          const ctx = canvas.getContext('2d');
+          const img = new Image();
+          img.onload = () => {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(img, 0, 0);
+          };
+          img.src = history[historyStep - 1];
+          setHistoryStep(historyStep - 1);
+        }
+      };
+
+      const redo = () => {
+        if (historyStep < history.length - 1) {
+          const canvas = canvasRef.current;
+          const ctx = canvas.getContext('2d');
+          const img = new Image();
+          img.onload = () => {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(img, 0, 0);
+          };
+          img.src = history[historyStep + 1];
+          setHistoryStep(historyStep + 1);
+        }
+      };
+
+      const clearCanvas = () => {
+        const canvas = canvasRef.current;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        saveToHistory();
+      };
+
+      const saveImage = () => {
+        const canvas = canvasRef.current;
+        const dataUrl = canvas.toDataURL('image/png');
+        const link = document.createElement('a');
+        link.download = `notes-${Date.now()}.png`;
+        link.href = dataUrl;
+        link.click();
+        if (onSave) onSave(dataUrl);
+      };
+
+      return (
+        <div className="flex flex-col h-full">
+          <div className="flex items-center gap-2 p-2 bg-slate-100 dark:bg-slate-700 border-b dark:border-slate-600 flex-wrap">
+            <button onClick={() => setTool('pen')} className={`px-3 py-1 rounded ${tool === 'pen' ? 'bg-blue-500 text-white' : 'bg-white dark:bg-slate-600'}`}>✏️ Pen</button>
+            <button onClick={() => setTool('highlighter')} className={`px-3 py-1 rounded ${tool === 'highlighter' ? 'bg-yellow-400 text-white' : 'bg-white dark:bg-slate-600'}`}>🖍️ Highlighter</button>
+            <button onClick={() => setTool('eraser')} className={`px-3 py-1 rounded ${tool === 'eraser' ? 'bg-pink-500 text-white' : 'bg-white dark:bg-slate-600'}`}>🧹 Eraser</button>
+            <input type="color" value={color} onChange={(e) => setColor(e.target.value)} className="w-10 h-8 rounded cursor-pointer" />
+            <input type="range" min="1" max="10" value={lineWidth} onChange={(e) => setLineWidth(e.target.value)} className="w-20" />
+            <button onClick={undo} disabled={historyStep === 0} className="px-3 py-1 rounded bg-white dark:bg-slate-600 disabled:opacity-50">↶ Undo</button>
+            <button onClick={redo} disabled={historyStep === history.length - 1} className="px-3 py-1 rounded bg-white dark:bg-slate-600 disabled:opacity-50">↷ Redo</button>
+            <button onClick={clearCanvas} className="px-3 py-1 rounded bg-red-500 text-white">🗑️ Clear</button>
+            <button onClick={saveImage} className="px-3 py-1 rounded bg-green-500 text-white">💾 Save</button>
+          </div>
+          <canvas
+            ref={canvasRef}
+            width={800}
+            height={600}
+            onMouseDown={startDrawing}
+            onMouseMove={draw}
+            onMouseUp={stopDrawing}
+            onMouseLeave={stopDrawing}
+            className="flex-1 bg-white cursor-crosshair"
+          />
+        </div>
+      );
+    };
+
+    // Enhanced Call Controls Component
+    const CallControls = ({ isMuted, isCamOff, isSpeakerOn, isOnHold, onToggleMic, onToggleCam, onToggleSpeaker, onToggleHold, onToggleFullscreen, onHangUp, showCam = true }) => {
+        return (
+            <div className="bg-slate-100 dark:bg-slate-800 px-4 py-3 flex items-center justify-center gap-2 sm:gap-4 flex-wrap">
+                <button
+                    onClick={onToggleMic}
+                    className={`w-14 h-14 flex items-center justify-center rounded-full text-white text-2xl ${isMuted ? 'bg-red-500 hover:bg-red-600' : 'bg-slate-600 hover:bg-slate-700'}`}
+                    title={isMuted ? 'Unmute Microphone' : 'Mute Microphone'}
+                >
+                    {isMuted ? '🔇' : '🎤'}
+                </button>
+
+                {showCam && (
+                    <button
+                        onClick={onToggleCam}
+                        className={`w-14 h-14 flex items-center justify-center rounded-full text-white text-2xl ${isCamOff ? 'bg-red-500 hover:bg-red-600' : 'bg-slate-600 hover:bg-slate-700'}`}
+                        title={isCamOff ? 'Turn Camera On' : 'Turn Camera Off'}
+                    >
+                        {isCamOff ? '📷' : '📸'}
+                    </button>
+                )}
+
+                <button
+                    onClick={onToggleSpeaker}
+                    className={`w-14 h-14 flex items-center justify-center rounded-full text-white text-2xl ${!isSpeakerOn ? 'bg-yellow-500 hover:bg-yellow-600' : 'bg-slate-600 hover:bg-slate-700'}`}
+                    title={isSpeakerOn ? 'Mute Speaker' : 'Unmute Speaker'}
+                >
+                    {isSpeakerOn ? '🔊' : '🔈'}
+                </button>
+
+                <button
+                    onClick={onToggleHold}
+                    className={`w-14 h-14 flex items-center justify-center rounded-full text-white text-2xl ${isOnHold ? 'bg-blue-500 hover:bg-blue-600' : 'bg-slate-600 hover:bg-slate-700'}`}
+                    title={isOnHold ? 'Resume Call' : 'Hold Call'}
+                >
+                    {isOnHold ? '▶️' : '⏸️'}
+                </button>
+                
+                {onToggleFullscreen && (
+                     <button
+                        onClick={onToggleFullscreen}
+                        className="w-14 h-14 flex items-center justify-center rounded-full text-white text-xl bg-slate-600 hover:bg-slate-700"
+                        title="Toggle Fullscreen"
+                    >
+                        ⛶
+                    </button>
+                )}
+
+
+                <button
+                    onClick={onHangUp}
+                    className="w-16 h-14 flex items-center justify-center rounded-full bg-red-600 text-white hover:bg-red-700 text-2xl -rotate-[135deg]"
+                    title="End Call"
+                >
+                    📞
+                </button>
+            </div>
+        );
+    };
+
+    // Normal Video/Voice Call Component with Enhanced Controls
+    const NormalCall = ({ user, friend, callData, onHangUp, isMuted, isCamOff, isSpeakerOn, isOnHold, onToggleMic, onToggleCam, onToggleSpeaker, onToggleHold }) => {
+      const { position, windowRef, handleMouseDown, handleResizeStart } = useDraggableResizable();
+      const [isMinimized, setIsMinimized] = useState(false);
+      const [isMaximized, setIsMaximized] = useState(false);
+      const [isFullscreen, setIsFullscreen] = useState(false);
+
+      const localVideoRef = useRef(null);
+      const remoteVideoRef = useRef(null);
+      const remoteAudioRef = useRef(null);
+      
+      const toggleFullscreen = () => {
+        const elem = windowRef.current;
+        if (!elem) return;
+        if (!document.fullscreenElement) {
+            elem.requestFullscreen().catch(err => console.error(`Error attempting to enable full-screen mode: ${err.message}`));
+        } else {
+            document.exitFullscreen();
+        }
+      };
+
+      useEffect(() => {
+        const handler = () => setIsFullscreen(!!document.fullscreenElement);
+        document.addEventListener('fullscreenchange', handler);
+        return () => document.removeEventListener('fullscreenchange', handler);
+      }, []);
+
+      useEffect(() => {
+        if (callData.localStream && localVideoRef.current) {
+          localVideoRef.current.srcObject = callData.localStream;
+        }
+        if (callData.remoteStream) {
+          if (callData.type === 'video' && remoteVideoRef.current) {
+            remoteVideoRef.current.srcObject = callData.remoteStream;
+          }
+          if (callData.type === 'audio' && remoteAudioRef.current) {
+            remoteAudioRef.current.srcObject = callData.remoteStream;
+          }
+        }
+      }, [callData]);
+
+      if (isMinimized) {
+        return (
+          <div className="fixed bottom-4 right-4 z-[70] bg-gradient-to-r from-blue-600 to-purple-600 text-white rounded-xl shadow-2xl p-3 cursor-pointer" onClick={() => setIsMinimized(false)}>
+            <div className="flex items-center gap-2">
+              <div className={`w-3 h-3 rounded-full animate-pulse ${isOnHold ? 'bg-yellow-400' : 'bg-green-400'}`}></div>
+              <span className="font-semibold">{isOnHold ? '⏸️ ' : ''}Call with {friend?.displayName || 'Friend'}</span>
+            </div>
+          </div>
+        );
+      }
+
+      const style = isMaximized 
+        ? { position: 'fixed', inset: '20px', width: 'auto', height: 'auto' }
+        : { position: 'fixed', left: position.x, top: position.y, width: position.width, height: position.height };
+
+      return (
+        <div ref={windowRef} style={style} className="z-[70] bg-white dark:bg-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col border-2 border-primary neon-border">
+          <div className="call-window-header bg-slate-900 text-white px-4 py-3 flex items-center justify-between" onMouseDown={handleMouseDown}>
+            <div className="flex items-center gap-2">
+              <div className={`w-2 h-2 rounded-full ${isOnHold ? 'bg-yellow-400 on-hold-indicator' : 'bg-green-400 animate-pulse'}`}></div>
+              <span className="font-semibold">{isOnHold ? '⏸️ Call on Hold' : `${callData.type === 'video' ? '📹' : '📞'} ${friend?.displayName || 'Friend'}`}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button onClick={() => setIsMinimized(true)} className="hover:bg-white/20 rounded px-2 py-1">_</button>
+              <button onClick={() => setIsMaximized(!isMaximized)} className="hover:bg-white/20 rounded px-2 py-1">□</button>
+              <button onClick={onHangUp} className="hover:bg-red-500 rounded px-2 py-1">✕</button>
+            </div>
+          </div>
+          <div className="flex-1 relative bg-black">
+            {isOnHold && (
+              <div className="absolute inset-0 bg-black/80 backdrop-blur-sm z-10 flex items-center justify-center">
+                <div className="text-center text-white">
+                  <div className="text-6xl mb-4 on-hold-indicator">⏸️</div>
+                  <div className="text-2xl font-semibold">Call On Hold</div>
+                  <div className="text-sm mt-2 opacity-75">Press Resume to continue</div>
+                </div>
+              </div>
+            )}
+            {callData.type === 'video' ? (
+              <>
+                <video ref={remoteVideoRef} autoPlay playsInline className="w-full h-full object-cover" muted={!isSpeakerOn} />
+                <video ref={localVideoRef} autoPlay muted playsInline className={`absolute bottom-20 sm:bottom-24 right-4 w-32 h-24 sm:w-40 sm:h-28 rounded-lg shadow-lg object-cover border-2 border-white transition-opacity ${isCamOff ? 'opacity-0' : 'opacity-100'}`} />
+              </>
+            ) : (
+              <div className="flex items-center justify-center h-full text-white">
+                <div className="text-center">
+                   <img src={friend?.photoURL || 'https://via.placeholder.com/100'} alt="avatar" className="w-24 h-24 rounded-full mx-auto mb-4 border-2 border-primary" />
+                  <div className="text-2xl font-bold">{friend?.displayName}</div>
+                  <div className="text-sm opacity-75 mt-1">Voice Call</div>
+                </div>
+                <audio ref={remoteAudioRef} autoPlay muted={!isSpeakerOn} />
+              </div>
+            )}
+          </div>
+          <CallControls 
+            isMuted={isMuted}
+            isCamOff={isCamOff}
+            isSpeakerOn={isSpeakerOn}
+            isOnHold={isOnHold}
+            onToggleMic={onToggleMic}
+            onToggleCam={onToggleCam}
+            onToggleSpeaker={onToggleSpeaker}
+            onToggleHold={onToggleHold}
+            onToggleFullscreen={toggleFullscreen}
+            onHangUp={onHangUp}
+            showCam={callData.type === 'video'}
+          />
+          {!isMaximized && !isFullscreen && <div className="resizable-handle se" onMouseDown={handleResizeStart}></div>}
+        </div>
+      );
+    };
+
+    // Movie Time Mode Component with Enhanced Controls
+    const MovieMode = ({ user, friend, callData, onHangUp, isMuted, isCamOff, isSpeakerOn, isOnHold, onToggleMic, onToggleCam, onToggleSpeaker, onToggleHold }) => {
+      const { position, windowRef, handleMouseDown, handleResizeStart } = useDraggableResizable({ x: 50, y: 50, width: 1000, height: 700 });
+      const [isMinimized, setIsMinimized] = useState(false);
+      const [viewMode, setViewMode] = useState('presentation');
+      const [isSharingScreen, setIsSharingScreen] = useState(false);
+      const [isFullscreen, setIsFullscreen] = useState(false);
+
+      const screenRef = useRef(null);
+      const localVideoRef = useRef(null);
+      const remoteVideoRef = useRef(null);
+
+      const toggleFullscreen = () => {
+        const elem = windowRef.current;
+        if (!elem) return;
+        if (!document.fullscreenElement) {
+            elem.requestFullscreen().catch(err => console.error(err));
+        } else {
+            document.exitFullscreen();
+        }
+      };
+
+      useEffect(() => {
+        const handler = () => setIsFullscreen(!!document.fullscreenElement);
+        document.addEventListener('fullscreenchange', handler);
+        return () => document.removeEventListener('fullscreenchange', handler);
+      }, []);
+
+      useEffect(() => {
+        if (callData.screenStream && screenRef.current) {
+          screenRef.current.srcObject = callData.screenStream;
+        }
+        if (callData.localStream && localVideoRef.current) {
+          localVideoRef.current.srcObject = callData.localStream;
+        }
+        if (callData.remoteStream && remoteVideoRef.current) {
+          remoteVideoRef.current.srcObject = callData.remoteStream;
+        }
+      }, [callData]);
+
+      const startScreenShare = async () => {
+        try {
+          const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+          if (screenRef.current) {
+            screenRef.current.srcObject = stream;
+          }
+          setIsSharingScreen(true);
+          if (callData.onScreenShare) callData.onScreenShare(stream);
+        } catch (err) {
+          console.error('Screen share failed:', err);
+          alert('Could not start screen sharing');
+        }
+      };
+
+      const stopScreenShare = () => {
+        if (screenRef.current && screenRef.current.srcObject) {
+          screenRef.current.srcObject.getTracks().forEach(t => t.stop());
+          screenRef.current.srcObject = null;
+        }
+        setIsSharingScreen(false);
+      };
+
+      if (isMinimized) {
+        return (
+          <div className="fixed bottom-4 right-4 z-[70] bg-gradient-to-r from-purple-600 to-pink-600 text-white rounded-xl shadow-2xl p-3 cursor-pointer" onClick={() => setIsMinimized(false)}>
+            <div className="flex items-center gap-2">
+              <span className="text-xl">{isOnHold ? '⏸️' : '🎬'}</span>
+              <span className="font-semibold">Movie Time with {friend?.displayName}</span>
+            </div>
+          </div>
+        );
+      }
+
+      return (
+        <div ref={windowRef} style={{ position: 'fixed', left: position.x, top: position.y, width: position.width, height: position.height }} className="z-[70] bg-slate-900 rounded-xl shadow-2xl overflow-hidden flex flex-col">
+          <div className="call-window-header bg-gradient-to-r from-purple-600 to-pink-600 text-white px-4 py-3 flex items-center justify-between" onMouseDown={handleMouseDown}>
+            <div className="flex items-center gap-2">
+              <span className="text-xl">{isOnHold ? '⏸️' : '🎬'}</span>
+              <span className="font-semibold">Movie Time • {friend?.displayName}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button onClick={() => setViewMode(v => v === 'presentation' ? 'grid' : 'presentation')} className="hover:bg-white/20 rounded px-3 py-1 text-sm">
+                {viewMode === 'presentation' ? '⊞ Grid' : '▭ Present'}
+              </button>
+              <button onClick={() => setIsMinimized(true)} className="hover:bg-white/20 rounded px-2 py-1">_</button>
+              <button onClick={onHangUp} className="hover:bg-red-500 rounded px-2 py-1">✕</button>
+            </div>
+          </div>
+          <div className="flex-1 relative">
+            {isOnHold && (
+              <div className="absolute inset-0 bg-black/80 backdrop-blur-sm z-20 flex items-center justify-center">
+                <div className="text-center text-white">
+                  <div className="text-6xl mb-4 on-hold-indicator">⏸️</div>
+                  <div className="text-2xl font-semibold">Session On Hold</div>
+                  <div className="text-sm mt-2 opacity-75">Press Resume to continue</div>
+                </div>
+              </div>
+            )}
+            {viewMode === 'presentation' ? (
+              <>
+                <div className={`w-full h-full bg-black flex items-center justify-center ${isSharingScreen ? 'neon-border' : ''}`}>
+                  {isSharingScreen || callData.screenStream ? (
+                    <video ref={screenRef} autoPlay playsInline className="max-w-full max-h-full" />
+                  ) : (
+                    <div className="text-white text-center">
+                      <div className="text-6xl mb-4">🎬</div>
+                      <div className="text-xl mb-4">No screen being shared</div>
+                      <button onClick={startScreenShare} className="px-6 py-3 rounded-lg bg-gradient-to-r from-purple-500 to-pink-500 hover:from-purple-600 hover:to-pink-600">
+                        Share Your Screen
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <div className="absolute bottom-20 sm:bottom-24 right-4 flex flex-col gap-2">
+                  <video ref={localVideoRef} autoPlay muted playsInline className={`w-32 h-24 sm:w-40 sm:h-28 rounded-lg shadow-lg object-cover border-2 border-purple-500 transition-opacity ${isCamOff ? 'opacity-0' : 'opacity-100'}`} />
+                  <video ref={remoteVideoRef} autoPlay playsInline className="w-32 h-24 sm:w-40 sm:h-28 rounded-lg shadow-lg object-cover border-2 border-pink-500" muted={!isSpeakerOn}/>
+                </div>
+              </>
+            ) : (
+              <div className="grid grid-cols-2 gap-2 p-2 h-full">
+                <div className="bg-black rounded-lg overflow-hidden">
+                  <video ref={screenRef} autoPlay playsInline className="w-full h-full object-cover" />
+                </div>
+                <div className="bg-black rounded-lg overflow-hidden">
+                  <video ref={localVideoRef} autoPlay muted playsInline className={`w-full h-full object-cover transition-opacity ${isCamOff ? 'opacity-0' : 'opacity-100'}`} />
+                </div>
+                <div className="bg-black rounded-lg overflow-hidden col-span-2">
+                  <video ref={remoteVideoRef} autoPlay playsInline className="w-full h-full object-cover" muted={!isSpeakerOn} />
+                </div>
+              </div>
+            )}
+          </div>
+           <div className="bg-slate-800 px-4 py-3 flex items-center justify-center gap-2 flex-wrap">
+             <CallControls 
+                isMuted={isMuted}
+                isCamOff={isCamOff}
+                isSpeakerOn={isSpeakerOn}
+                isOnHold={isOnHold}
+                onToggleMic={onToggleMic}
+                onToggleCam={onToggleCam}
+                onToggleSpeaker={onToggleSpeaker}
+                onToggleHold={onToggleHold}
+                onToggleFullscreen={toggleFullscreen}
+                onHangUp={onHangUp}
+                showCam={true}
+              />
+              {isSharingScreen ? (
+              <button onClick={stopScreenShare} className="px-3 py-2 rounded-lg bg-red-500 text-white text-sm hover:bg-red-600">
+                ⏹️ Stop Sharing
+              </button>
+            ) : (
+              <button onClick={startScreenShare} className="px-3 py-2 rounded-lg bg-purple-500 text-white text-sm hover:bg-purple-600">
+                📺 Share Screen
+              </button>
+            )}
+           </div>
+          {!isFullscreen && <div className="resizable-handle se" onMouseDown={handleResizeStart}></div>}
+        </div>
+      );
+    };
+
+    // Detachable Notebook Window
+    const NotebookWindow = ({ onClose }) => {
+      const { position, windowRef, handleMouseDown, handleResizeStart } = useDraggableResizable({ x: 150, y: 150, width: 900, height: 700 });
+      const [isMinimized, setIsMinimized] = useState(false);
+
+      if (isMinimized) {
+        return (
+          <div className="fixed bottom-20 right-4 z-[71] bg-gradient-to-r from-amber-500 to-orange-500 text-white rounded-xl shadow-2xl p-3 cursor-pointer" onClick={() => setIsMinimized(false)}>
+            <div className="flex items-center gap-2">
+              <span className="text-xl">📓</span>
+              <span className="font-semibold">Notebook</span>
+            </div>
+          </div>
+        );
+      }
+
+      return (
+        <div ref={windowRef} style={{ position: 'fixed', left: position.x, top: position.y, width: position.width, height: position.height }} className="z-[71] bg-white dark:bg-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col">
+          <div className="call-window-header bg-gradient-to-r from-amber-500 to-orange-500 text-white px-4 py-3 flex items-center justify-between" onMouseDown={handleMouseDown}>
+            <div className="flex items-center gap-2">
+              <span className="text-xl">📓</span>
+              <span className="font-semibold">Collaborative Notebook</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button onClick={() => setIsMinimized(true)} className="hover:bg-white/20 rounded px-2 py-1">_</button>
+              <button onClick={onClose} className="hover:bg-red-500 rounded px-2 py-1">✕</button>
+            </div>
+          </div>
+          <div className="flex-1 overflow-hidden">
+            <DrawingCanvas />
+          </div>
+          <div className="resizable-handle se" onMouseDown={handleResizeStart}></div>
+        </div>
+      );
+    };
+
+    // Study Mode Component with Detachable Notebook
+    const StudyMode = ({ user, friend, callData, onHangUp, isMuted, isCamOff, isSpeakerOn, isOnHold, onToggleMic, onToggleCam, onToggleSpeaker, onToggleHold }) => {
+      const { position, windowRef, handleMouseDown, handleResizeStart } = useDraggableResizable({ x: 30, y: 30, width: 1200, height: 800 });
+      const [isMinimized, setIsMinimized] = useState(false);
+      const [notebookDetached, setNotebookDetached] = useState(false);
+      const [isSharingScreen, setIsSharingScreen] = useState(false);
+      const [isFullscreen, setIsFullscreen] = useState(false);
+
+      const screenRef = useRef(null);
+      const localVideoRef = useRef(null);
+      const remoteVideoRef = useRef(null);
+      
+      const toggleFullscreen = () => {
+        const elem = windowRef.current;
+        if (!elem) return;
+        if (!document.fullscreenElement) {
+            elem.requestFullscreen().catch(err => console.error(err));
+        } else {
+            document.exitFullscreen();
+        }
+      };
+
+      useEffect(() => {
+        const handler = () => setIsFullscreen(!!document.fullscreenElement);
+        document.addEventListener('fullscreenchange', handler);
+        return () => document.removeEventListener('fullscreenchange', handler);
+      }, []);
+
+      useEffect(() => {
+        if (callData.screenStream && screenRef.current) {
+          screenRef.current.srcObject = callData.screenStream;
+        }
+        if (callData.localStream && localVideoRef.current) {
+          localVideoRef.current.srcObject = callData.localStream;
+        }
+        if (callData.remoteStream && remoteVideoRef.current) {
+          remoteVideoRef.current.srcObject = callData.remoteStream;
+        }
+      }, [callData]);
+
+      const startScreenShare = async () => {
+        try {
+          const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+          if (screenRef.current) {
+            screenRef.current.srcObject = stream;
+          }
+          setIsSharingScreen(true);
+          if (callData.onScreenShare) callData.onScreenShare(stream);
+        } catch (err) {
+          console.error('Screen share failed:', err);
+          alert('Could not start screen sharing');
+        }
+      };
+
+      const stopScreenShare = () => {
+        if (screenRef.current && screenRef.current.srcObject) {
+          screenRef.current.srcObject.getTracks().forEach(t => t.stop());
+          screenRef.current.srcObject = null;
+        }
+        setIsSharingScreen(false);
+      };
+
+      if (isMinimized) {
+        return (
+          <div className="fixed bottom-4 right-4 z-[70] bg-gradient-to-r from-green-600 to-teal-600 text-white rounded-xl shadow-2xl p-3 cursor-pointer" onClick={() => setIsMinimized(false)}>
+            <div className="flex items-center gap-2">
+              <span className="text-xl">{isOnHold ? '⏸️' : '📚'}</span>
+              <span className="font-semibold">Study Session with {friend?.displayName}</span>
+            </div>
+          </div>
+        );
+      }
+
+      return (
+        <>
+          <div ref={windowRef} style={{ position: 'fixed', left: position.x, top: position.y, width: position.width, height: position.height }} className="z-[70] bg-white dark:bg-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col">
+            <div className="call-window-header bg-gradient-to-r from-green-600 to-teal-600 text-white px-4 py-3 flex items-center justify-between" onMouseDown={handleMouseDown}>
+              <div className="flex items-center gap-2">
+                <span className="text-xl">{isOnHold ? '⏸️' : '📚'}</span>
+                <span className="font-semibold">Study Mode • {friend?.displayName}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button onClick={() => setNotebookDetached(!notebookDetached)} className="hover:bg-white/20 rounded px-3 py-1 text-sm">
+                  {notebookDetached ? '📎 Attach Notes' : '🪟 Detach Notes'}
+                </button>
+                <button onClick={() => setIsMinimized(true)} className="hover:bg-white/20 rounded px-2 py-1">_</button>
+                <button onClick={onHangUp} className="hover:bg-red-500 rounded px-2 py-1">✕</button>
+              </div>
+            </div>
+            <div className="flex-1 flex overflow-hidden">
+              <div className="flex-1 flex flex-col bg-black">
+                <div className="flex-1 relative">
+                  {isOnHold && (
+                    <div className="absolute inset-0 bg-black/80 backdrop-blur-sm z-20 flex items-center justify-center">
+                      <div className="text-center text-white">
+                        <div className="text-6xl mb-4 on-hold-indicator">⏸️</div>
+                        <div className="text-2xl font-semibold">Study Session On Hold</div>
+                        <div className="text-sm mt-2 opacity-75">Press Resume to continue</div>
+                      </div>
+                    </div>
+                  )}
+                  {isSharingScreen || callData.screenStream ? (
+                    <video ref={screenRef} autoPlay playsInline className="w-full h-full object-contain neon-border" />
+                  ) : (
+                    <div className="flex items-center justify-center h-full text-white">
+                      <div className="text-center">
+                        <div className="text-6xl mb-4">📚</div>
+                        <div className="text-xl mb-4">Start sharing to study together</div>
+                        <button onClick={startScreenShare} className="px-6 py-3 rounded-lg bg-gradient-to-r from-green-500 to-teal-500 hover:from-green-600 hover:to-teal-600">
+                          Share Your Screen
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  <div className="absolute top-4 right-4 flex gap-2">
+                    <video ref={localVideoRef} autoPlay muted playsInline className={`w-32 h-24 rounded-lg shadow-lg object-cover border-2 border-green-500 transition-opacity ${isCamOff ? 'opacity-0' : 'opacity-100'}`} />
+                    <video ref={remoteVideoRef} autoPlay playsInline className="w-32 h-24 rounded-lg shadow-lg object-cover border-2 border-teal-500" muted={!isSpeakerOn} />
+                  </div>
+                </div>
+                <div className="bg-slate-800 px-4 py-3 flex items-center justify-center gap-2 flex-wrap">
+                  <CallControls 
+                    isMuted={isMuted}
+                    isCamOff={isCamOff}
+                    isSpeakerOn={isSpeakerOn}
+                    isOnHold={isOnHold}
+                    onToggleMic={onToggleMic}
+                    onToggleCam={onToggleCam}
+                    onToggleSpeaker={onToggleSpeaker}
+                    onToggleHold={onToggleHold}
+                    onToggleFullscreen={toggleFullscreen}
+                    onHangUp={onHangUp}
+                    showCam={true}
+                  />
+                   {isSharingScreen ? (
+                    <button onClick={stopScreenShare} className="px-3 py-2 rounded-lg bg-red-500 text-white text-sm hover:bg-red-600">
+                      ⏹️ Stop Sharing
+                    </button>
+                  ) : (
+                    <button onClick={startScreenShare} className="px-3 py-2 rounded-lg bg-green-500 text-white text-sm hover:bg-green-600">
+                      📺 Share Screen
+                    </button>
+                  )}
+                </div>
+              </div>
+              {!notebookDetached && (
+                <div className="w-96 border-l border-slate-300 dark:border-slate-700 flex flex-col">
+                  <div className="bg-gradient-to-r from-green-100 to-teal-100 dark:from-green-900 dark:to-teal-900 px-4 py-2 font-semibold">
+                    📝 Collaborative Notes
+                  </div>
+                  <DrawingCanvas />
+                </div>
+              )}
+            </div>
+            {!isFullscreen && <div className="resizable-handle se" onMouseDown={handleResizeStart}></div>}
+          </div>
+          {notebookDetached && <NotebookWindow onClose={() => setNotebookDetached(false)} />}
+        </>
+      );
+    };
+
+    // Call Mode Selector Modal
+    const CallModeSelector = ({ open, onClose, onSelectMode, friend }) => {
+      if (!open) return null;
+      
+      const modes = [
+        { id: 'normal-video', name: 'Video Call', icon: '📹', description: 'Standard video call', color: 'from-blue-500 to-purple-500' },
+        { id: 'normal-audio', name: 'Voice Call', icon: '📞', description: 'Audio only call', color: 'from-indigo-500 to-blue-500' },
+        { id: 'movie', name: 'Movie Time', icon: '🎬', description: 'Watch together with screen sharing', color: 'from-purple-500 to-pink-500' },
+        { id: 'study', name: 'Study Mode', icon: '📚', description: 'Study together with notes', color: 'from-green-500 to-teal-500' }
+      ];
+
+      return (
+        <div className="fixed inset-0 z-[65] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl bg-white dark:bg-slate-800 rounded-2xl shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b dark:border-slate-700 bg-gradient-to-r from-blue-600 to-purple-600 text-white">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xl font-semibold">Choose Call Mode</h2>
+                <button onClick={onClose} className="p-2 rounded-full hover:bg-white/20">✕</button>
+              </div>
+              <p className="text-sm text-white/80 mt-1">Select how you want to connect with {friend?.displayName || 'your friend'}</p>
+            </div>
+            <div className="p-6 grid grid-cols-1 sm:grid-cols-2 gap-4">
+              {modes.map(mode => (
+                <button
+                  key={mode.id}
+                  onClick={() => { onSelectMode(mode.id); onClose(); }}
+                  className="group relative overflow-hidden rounded-xl p-6 text-left transition-all hover:scale-105 hover:shadow-xl bg-slate-50 dark:bg-slate-900/50"
+                >
+                  <div className={`absolute inset-0 bg-gradient-to-br ${mode.color} opacity-10 group-hover:opacity-20 transition`}></div>
+                  <div className="relative">
+                    <div className="text-4xl mb-3">{mode.icon}</div>
+                    <div className="font-bold text-lg mb-1 text-gray-900 dark:text-white">{mode.name}</div>
+                    <div className="text-sm text-gray-600 dark:text-gray-400">{mode.description}</div>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      );
+    };
+    /* ===== Friend info popup + zoomable image components ===== */
+const FriendInfoPopup = ({ user, friend, nickname, setNickname, onClose }) => {
+  if (!friend) return null;
+  // local save handler (saves nickname under users/{me}/nicknames/{friendUid})
+  const saveNickname = async () => {
+    try {
+      if (!user || !friend) return;
+      await __db.collection('users').doc(user.uid)
+        .collection('nicknames').doc(friend.uid).set({ nickname: (nickname||'').trim() }, { merge: true });
+      onClose();
+    } catch (e) {
+      console.error('Failed saving nickname', e);
+      alert('Could not save nickname: ' + e.message);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-[200] bg-black/40 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className="w-full max-w-sm bg-white dark:bg-slate-800 rounded-xl shadow-xl p-5 animate-slide">
+        <div className="flex justify-between items-start">
+          <h3 className="text-lg font-semibold">Friend Info</h3>
+          <button onClick={onClose} className="text-slate-500 hover:text-slate-700">✕</button>
+        </div>
+
+        <div className="mt-4 flex items-center gap-3">
+          <div className="h-12 w-12 rounded-full overflow-hidden bg-slate-200 flex items-center justify-center">
+            {friend?.photoURL ? <img src={friend.photoURL} className="h-full w-full object-cover" /> :
+              <span className="text-xl font-bold">{(friend?.displayName||'?')[0]}</span>}
+          </div>
+          <div>
+            <div className="text-sm text-slate-600 dark:text-slate-300">Assigned ID</div>
+            <div className="font-mono text-sm bg-slate-100 dark:bg-slate-900 px-2 py-1 rounded mt-1 break-all">{friend?.assignedId || '—'}</div>
+          </div>
+        </div>
+
+        <label className="block text-sm mt-4">Nickname (your custom name for them)</label>
+        <input value={nickname} onChange={e => setNickname(e.target.value)}
+               className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+
+        <div className="flex justify-end gap-2 mt-4">
+          <button onClick={onClose} className="px-3 py-2 rounded-lg bg-slate-200 dark:bg-slate-700">Cancel</button>
+          <button onClick={saveNickname} className="px-3 py-2 rounded-lg bg-blue-500 text-white">Save</button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const ZoomImage = ({ src, onClose }) => {
+  if (!src) return null;
+  return (
+    <div className="fixed inset-0 z-[210] bg-black/85 flex items-center justify-center p-4">
+      <img src={src} alt="zoom" className="max-w-[95%] max-h-[95%] rounded-xl shadow-2xl" />
+      <button onClick={onClose} className="absolute top-5 right-5 text-white text-2xl">✕</button>
+    </div>
+  );
+};
+
+
+ function ChatPanel({user,chatId,onBack, showToast}){
+  const [messages, setMessages] = useState([]);
+  const [friend, setFriend] = useState(null);
+
+  // Existing states
+  const [showFriendInfo, setShowFriendInfo] = useState(false);
+  const [customNickname, setCustomNickname] = useState('');
+  const [zoomPfp, setZoomPfp] = useState(false);
+
+  // Assigned-user window (centered)
+  const [assigneeOpen, setAssigneeOpen] = useState(false);
+  const [assigneeCopied, setAssigneeCopied] = useState(false);
+  const [savingNickname, setSavingNickname] = useState(false);
+
+  const messagesEndRef = useRef(null);
+  const [menuState, setMenuState] = useState({ open: false, message: null, x: 0, y: 0 });
+
+  const friendUid = useMemo(() => {
+    if (!user || !chatId) return null;
+    const parts = chatId.split('_');
+    return parts[0] === user.uid ? parts[1] : parts[0];
+  }, [user, chatId]);
+
+  // Resolve display name everywhere (nickname > profile name > fallback)
+  const displayName = useMemo(() => {
+    const n = (customNickname || '').trim();
+    return n || friend?.displayName || 'User';
+  }, [customNickname, friend?.displayName]);
+
+  // Load saved nickname for this friend (if any) and keep it live
+  useEffect(() => {
+    let unsub = null;
+    if (user && friend && friend.uid) {
+      const docRef = __db.collection('users').doc(user.uid).collection('nicknames').doc(friend.uid);
+      docRef.get().then(snap => {
+        if (snap.exists) setCustomNickname(snap.data().nickname || '');
+      }).catch(e => console.warn('Could not load nickname', e));
+      unsub = docRef.onSnapshot(snap => {
+        if (snap.exists) setCustomNickname(snap.data().nickname || '');
+      }, () => {});
+    }
+    return () => { if (typeof unsub === 'function') unsub(); };
+  }, [user, friend]);
+
+  // Fetch friend profile
+  useEffect(() => {
+    if (!user || !chatId || !friendUid) return;
+    const unsub = __db.collection('users').doc(friendUid).onSnapshot(
+      snap => { if (snap.exists) setFriend(snap.data()); },
+      err => console.error("Error fetching friend details:", err)
+    );
+    return () => unsub();
+  }, [user, chatId, friendUid]);
+
+  // Messages listener
+  useEffect(() => {
+    if (!chatId) return;
+    const unsub = __db.collection('chats').doc(chatId).collection('messages').orderBy('timestamp').onSnapshot(
+      s => setMessages(s.docs.map(d => ({id: d.id, ...d.data()}))),
+      err => {
+        console.error('Messages listener error:', err);
+        alert(`Could not load messages. Check permissions for "chats/${chatId}/messages"`);
+      }
+    );
+    return () => unsub();
+  }, [chatId]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages]);
+
+  // ================= UNREAD LOGIC (Home badge ONLY) =================
+  // Home screen should read: chats/{chatId}/members/{currentUserUid}.unread
+  const markCurrentAsRead = useCallback(async () => {
+    if (!chatId || !user?.uid) return;
+    try {
+      await __db
+        .collection('chats').doc(chatId)
+        .collection('members').doc(user.uid)
+        .set({ lastReadAt: __serverTimestamp(), unread: 0 }, { merge: true });
+    } catch (e) {
+      console.warn('markCurrentAsRead failed', e);
+    }
+  }, [chatId, user?.uid]);
+
+  const incrementUnreadForUser = useCallback(async (targetUid, delta) => {
+    if (!chatId || !targetUid) return;
+    const ref = __db.collection('chats').doc(chatId).collection('members').doc(targetUid);
+    try {
+      await __db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        const prev = snap.exists ? (snap.data().unread || 0) : 0;
+        const next = Math.max(0, prev + delta);
+        tx.set(ref, { unread: next }, { merge: true });
+      });
+    } catch (e) {
+      console.warn('incrementUnreadForUser failed', e);
+    }
+  }, [chatId]);
+
+  // Clear my unread when viewing the chat and on new messages while open
+  useEffect(() => {
+    markCurrentAsRead();
+  }, [markCurrentAsRead, messages]);
+
+  useEffect(() => {
+    const onFocus = () => markCurrentAsRead();
+    const onVis = () => { if (document.visibilityState === 'visible') markCurrentAsRead(); };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [markCurrentAsRead]);
+
+  // ================= Context Menu handlers =================
+  const handleOpenMenu = (message, event) => {
+    setMenuState({ open: true, message, x: event.clientX, y: event.clientY });
+  };
+  const handleCloseMenu = () => {
+    setMenuState({ open: false, message: null, x: 0, y: 0 });
+  };
+  const handleUnsend = async () => {
+    if (!menuState.message) return;
+    try {
+        await __db.collection('chats').doc(chatId).collection('messages').doc(menuState.message.id).delete();
+        showToast('Message unsent');
+    } catch(e) {
+        console.error("Unsend error:", e);
+        showToast("⚠️ Could not unsend message");
+    }
+    handleCloseMenu();
+  };
+  const handleCopy = () => {
+    if (!menuState.message?.text) return;
+    const textToCopy = dec(menuState.message.text);
+    copyText(textToCopy);
+    showToast('Text copied!');
+    handleCloseMenu();
+  };
+
+  // ================= Send Message + update friend's unread =================
+  const sendMessage = async (messageData) => {
+    if (!user || !chatId) return;
+    
+    let payload = {};
+    try {
+      switch (messageData.type) {
+        case 'text':
+          payload = { text: enc(messageData.text) };
+          break;
+        case 'gif':
+          payload = { gifUrl: messageData.gifUrl };
+          break;
+        case 'sticker':
+          payload = { stickerUrl: messageData.stickerUrl };
+          break;
+        case 'voice':
+          const voiceUrl = await uploadToCloudinary(messageData.voice);
+          payload = { voiceUrl: voiceUrl, duration: messageData.duration };
+          break;
+        case 'file':
+          const fileUrl = await uploadToCloudinary(messageData.file);
+          payload = { fileInfo: { url: fileUrl, name: messageData.file.name, size: messageData.file.size, type: messageData.file.type }};
+          break;
+        default:
+          throw new Error('Unknown message type');
+      }
+
+      const msgRef = await __db.collection('chats').doc(chatId).collection('messages').add({
+        ...payload,
+        senderId: user.uid,
+        senderName: user.displayName || user.email,
+        timestamp: __serverTimestamp()
+      });
+
+      // Optional chat meta for Home ordering
+      try {
+        await __db.collection('chats').doc(chatId).set({
+          lastMessageId: msgRef.id,
+          lastMessageAt: __serverTimestamp(),
+          lastMessageFrom: user.uid
+        }, { merge: true });
+      } catch (_) {}
+
+      // Increase friend's unread counter for this chat
+      if (friendUid) {
+        await incrementUnreadForUser(friendUid, +1);
+      }
+      // Keep my unread cleared since I'm in this chat
+      await markCurrentAsRead();
+
+    } catch(e) {
+      console.error('Error sending message:', e);
+      alert('Failed to send message: ' + e.message);
+    }
+  };
+
+  // ================== Calls ==================
+  const OutgoingCallUI = ({ friend, labelName, callData, onCancel, onToggleMic, onToggleCam, isMuted, isCamOff }) => {
+    return (
+      <div className="fixed inset-0 z-[80] bg-slate-900/90 backdrop-blur-md flex flex-col items-center justify-center text-white p-4">
+        <div className="text-center">
+          <div className="relative inline-block mb-6">
+            <img src={friend?.photoURL || 'https://via.placeholder.com/150'} alt="avatar" className="w-40 h-40 rounded-full object-cover mx-auto border-4 border-primary ringing-avatar" />
+          </div>
+          <h2 className="text-3xl font-bold">Calling {labelName}...</h2>
+          <p className="text-slate-300 mt-2">Waiting for them to pick up</p>
+        </div>
+        <div className="absolute bottom-10 left-1/2 -translate-x-1/2 w-full max-w-lg px-4">
+          <div className="bg-black/30 rounded-full px-4 py-3 flex items-center justify-center gap-4">
+            <button
+              onClick={onToggleMic}
+              className={`w-14 h-14 flex items-center justify-center rounded-full text-white text-2xl ${isMuted ? 'bg-red-500' : 'bg-slate-600'}`}
+              title={isMuted ? "Unmute" : "Mute"}
+            >
+              {isMuted ? '🔇' : '🎤'}
+            </button>
+            {callData.type === 'video' && (
+              <button
+                onClick={onToggleCam}
+                className={`w-14 h-14 flex items-center justify-center rounded-full text-white text-2xl ${isCamOff ? 'bg-red-500' : 'bg-slate-600'}`}
+                title={isCamOff ? "Camera On" : "Camera Off"}
+              >
+                {isCamOff ? '📷' : '📸'}
+              </button>
+            )}
+            <button
+              onClick={onCancel}
+              className="w-16 h-14 flex items-center justify-center rounded-full bg-red-600 text-white text-2xl -rotate-[135deg]"
+              title="Cancel Call"
+            >
+              📞
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const IncomingCallUI = ({ friend, labelName, callData, onAccept, onDecline }) => {
+    return (
+      <div className="fixed inset-0 z-[80] bg-slate-900/90 backdrop-blur-md flex flex-col items-center justify-center text-white p-4">
+        <div className="text-center">
+          <div className="relative inline-block mb-6">
+            <img src={friend?.photoURL || 'https://via.placeholder.com/150'} alt="avatar" className="w-40 h-40 rounded-full object-cover mx-auto border-4 border-primary ringing-avatar" />
+          </div>
+          <h2 className="text-3xl font-bold">{labelName} is calling</h2>
+          <p className="text-slate-300 mt-2">Incoming {callData.type} call</p>
+        </div>
+        <div className="absolute bottom-10 flex gap-8">
+          <button onClick={onDecline} className="flex flex-col items-center gap-2 text-red-400 hover:text-red-300">
+            <div className="w-16 h-16 rounded-full bg-red-600 grid place-items-center text-3xl -rotate-[135deg]">📞</div>
+            Decline
+          </button>
+          <button onClick={onAccept} className="flex flex-col items-center gap-2 text-green-400 hover:text-green-300">
+            <div className="w-16 h-16 rounded-full bg-green-500 grid place-items-center text-3xl">📞</div>
+            Accept
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const [callModeSelectOpen, setCallModeSelectOpen] = useState(false);
+  const [activeCall, setActiveCall] = useState(null); // { id, mode, type, phase, offer }
+  const [callData, setCallData] = useState({ localStream: null, remoteStream: null, screenStream: null, type: null, mode: null });
+  
+  const [isMuted, setIsMuted] = useState(false);
+  const [isCamOff, setIsCamOff] = useState(false);
+  const [isSpeakerOn, setIsSpeakerOn] = useState(true);
+  const [isOnHold, setIsOnHold] = useState(false);
+
+  const pcRef = useRef(null);
+  const localStreamRef = useRef(null);
+  const screenStreamRef = useRef(null);
+  const unsubCallRef = useRef(null);
+
+  const rtcConfig = useMemo(() => ({
+    iceServers: [{ urls: ['stun:stun.l.google.com:19302'] }]
+  }), []);
+  
+  const cleanup = useCallback(() => {
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach(t => t.stop());
+      localStreamRef.current = null;
+    }
+    if (screenStreamRef.current) {
+      screenStreamRef.current.getTracks().forEach(t => t.stop());
+      screenStreamRef.current = null;
+    }
+    if (pcRef.current) {
+      pcRef.current.close();
+      pcRef.current = null;
+    }
+    if (unsubCallRef.current) {
+      unsubCallRef.current();
+      unsubCallRef.current = null;
+    }
+    setActiveCall(null);
+    setCallData({ localStream: null, remoteStream: null, screenStream: null, type: null, mode: null });
+    setIsMuted(false);
+    setIsCamOff(false);
+    setIsSpeakerOn(true);
+    setIsOnHold(false);
+  }, []);
+
+  const hangUp = useCallback(async () => {
+    if (activeCall?.id) {
+      try {
+        const callRef = __db.collection('calls').doc(activeCall.id);
+        const callDoc = await callRef.get();
+        if(callDoc.exists){
+          const status = callDoc.data().status;
+          const updateField = status === 'ringing' ? 'rejected' : 'ended';
+          await callRef.update({ status: updateField, endedAt: __serverTimestamp() });
+        }
+      } catch(e) {
+        console.error('Hang up error:', e);
+      }
+    }
+    cleanup();
+  }, [activeCall, cleanup]);
+
+  const startCall = async (modeId) => {
+    if (!user || !friendUid) return;
+    
+    const [mode, type] = modeId.split('-');
+    const actualType = type || 'video';
+    
+    try {
+      const pc = new RTCPeerConnection(rtcConfig);
+      pcRef.current = pc;
+
+      const constraints = actualType === 'audio' 
+        ? { audio: true, video: false }
+        : { audio: { echoCancellation: true }, video: true };
+      
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      stream.getAudioTracks().forEach(t => t.enabled = !isMuted);
+      stream.getVideoTracks().forEach(t => t.enabled = !isCamOff);
+      localStreamRef.current = stream;
+      stream.getTracks().forEach(t => pc.addTrack(t, stream));
+
+      pc.ontrack = (event) => {
+        setCallData(prev => ({ ...prev, remoteStream: event.streams[0] }));
+      };
+
+      const callRef = __db.collection('calls').doc();
+      const offerDesc = await pc.createOffer();
+      await pc.setLocalDescription(offerDesc);
+
+      await callRef.set({
+        chatId,
+        from: user.uid,
+        to: friendUid,
+        type: actualType,
+        mode: mode,
+        status: 'ringing',
+        offer: { type: offerDesc.type, sdp: offerDesc.sdp },
+        createdAt: __serverTimestamp()
+      });
+
+      pc.onicecandidate = (e) => {
+        if (e.candidate) callRef.collection('offerCandidates').add(e.candidate.toJSON());
+      };
+
+      const answerUnsub = callRef.collection('answerCandidates').onSnapshot(snap => {
+        snap.docChanges().forEach(change => {
+          if (change.type === 'added' && pcRef.current) {
+            pcRef.current.addIceCandidate(new RTCIceCandidate(change.doc.data()));
+          }
+        });
+      });
+
+      const callUnsub = callRef.onSnapshot(async s => {
+        const d = s.data();
+        if (!d || !pcRef.current) return;
+        if (d.answer && !pcRef.current.currentRemoteDescription) {
+          await pcRef.current.setRemoteDescription(new RTCSessionDescription(d.answer));
+        }
+        if (d.status === 'connected') {
+          setActiveCall(prev => prev && prev.phase !== 'in-call' ? { ...prev, phase: 'in-call' } : prev);
+        }
+        if (d.status === 'ended' || d.status === 'rejected') {
+          cleanup();
+        }
+      });
+
+      unsubCallRef.current = () => {
+        answerUnsub();
+        callUnsub();
+      };
+
+      setActiveCall({ id: callRef.id, mode, type: actualType, phase: 'calling' });
+      setCallData(prev => ({ ...prev, localStream: stream, type: actualType, mode }));
+
+    } catch (e) {
+      console.error('Start call error:', e);
+      alert('Unable to start call: ' + e.message);
+      cleanup();
+    }
+  };
+  
+  const handleAcceptCall = useCallback(async () => {
+    if (!activeCall || activeCall.phase !== 'incoming') return;
+    
+    try {
+      const pc = new RTCPeerConnection(rtcConfig);
+      pcRef.current = pc;
+      const constraints = activeCall.type === 'audio'
+        ? { audio: true, video: false }
+        : { audio: true, video: true };
+      
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      localStreamRef.current = stream;
+      stream.getTracks().forEach(t => pc.addTrack(t, stream));
+
+      pc.ontrack = (event) => setCallData(prev => ({ ...prev, remoteStream: event.streams[0] }));
+
+      await pc.setRemoteDescription(new RTCSessionDescription(activeCall.offer));
+      const answerDesc = await pc.createAnswer();
+      await pc.setLocalDescription(answerDesc);
+
+      const callRef = __db.collection('calls').doc(activeCall.id);
+      await callRef.update({
+        answer: { type: answerDesc.type, sdp: answerDesc.sdp },
+        status: 'connected'
+      });
+
+      pc.onicecandidate = (e) => {
+        if (e.candidate) callRef.collection('answerCandidates').add(e.candidate.toJSON());
+      };
+
+      const offerUnsub = callRef.collection('offerCandidates').onSnapshot(snap => {
+        snap.docChanges().forEach(change => {
+          if (change.type === 'added' && pcRef.current) {
+            pcRef.current.addIceCandidate(new RTCIceCandidate(change.doc.data()));
+          }
+        });
+      });
+
+      const callUnsub = callRef.onSnapshot(s => {
+        const d = s.data();
+        if (d && (d.status === 'ended' || d.status === 'rejected')) cleanup();
+      });
+
+      unsubCallRef.current = () => { offerUnsub(); callUnsub(); };
+
+      setActiveCall(prev => ({ ...prev, phase: 'in-call' }));
+      setCallData({ localStream: stream, remoteStream: null, screenStream: null, type: activeCall.type, mode: activeCall.mode || 'normal' });
+
+    } catch (e) {
+      console.error('Accept call error:', e);
+      alert('Unable to accept call: ' + e.message);
+      cleanup();
+    }
+  }, [activeCall, cleanup]);
+
+  const handleDeclineCall = useCallback(async () => {
+    if(activeCall?.id) {
+      await __db.collection('calls').doc(activeCall.id).update({ status: 'rejected' });
+    }
+    cleanup();
+  }, [activeCall, cleanup]);
+
+  useEffect(() => {
+    if (!user || !chatId || activeCall) return;
+    const q = __db.collection('calls')
+      .where('to', '==', user.uid)
+      .where('chatId', '==', chatId)
+      .where('status', '==', 'ringing');
+
+    const unsub = q.onSnapshot(snap => {
+      if (snap.docs.length > 0 && !activeCall) {
+        const callDoc = snap.docs[0];
+        const call = callDoc.data();
+        setActiveCall({
+          id: callDoc.id,
+          from: call.from,
+          mode: call.mode,
+          type: call.type,
+          offer: call.offer,
+          phase: 'incoming'
+        });
+      }
+    });
+    return () => unsub();
+  }, [user, chatId, activeCall]);
+
+  const toggleMic = useCallback(() => setIsMuted(prev => {
+    const newState = !prev;
+    if(localStreamRef.current) localStreamRef.current.getAudioTracks().forEach(t => t.enabled = !newState);
+    return newState;
+  }), []);
+
+  const toggleCam = useCallback(() => setIsCamOff(prev => {
+    const newState = !prev;
+    if(localStreamRef.current) localStreamRef.current.getVideoTracks().forEach(t => t.enabled = !newState);
+    return newState;
+  }), []);
+
+  const toggleSpeaker = useCallback(() => setIsSpeakerOn(p => !p), []);
+  const toggleHold = useCallback(() => setIsOnHold(prev => {
+    const newHoldState = !prev;
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach(t => t.enabled = !newHoldState);
+    }
+    return newHoldState;
+  }), []);
+
+  const handleScreenShare = (stream) => {
+    screenStreamRef.current = stream;
+    setCallData(prev => ({ ...prev, screenStream: stream }));
+    if (pcRef.current && stream) {
+      stream.getTracks().forEach(track => {
+        pcRef.current.addTrack(track, stream);
+      });
+    }
+  };
+
+  const renderInCallComponent = () => {
+    if (!activeCall || !callData.mode) return null;
+    const callProps = {
+      user, friend, callData: { ...callData, onScreenShare: handleScreenShare },
+      onHangUp: hangUp, isMuted, isCamOff, isSpeakerOn, isOnHold,
+      onToggleMic: toggleMic, onToggleCam: toggleCam, onToggleSpeaker: toggleSpeaker, onToggleHold: toggleHold,
+    };
+    if (callData.mode === 'movie') return <MovieMode {...callProps} />;
+    if (callData.mode === 'study') return <StudyMode {...callProps} />;
+    return <NormalCall {...callProps} />;
+  };
+  
+  const renderCallUI = () => {
+    if (!activeCall) return null;
+    switch (activeCall.phase) {
+      case 'incoming':
+        return <IncomingCallUI friend={friend} labelName={displayName} callData={activeCall} onAccept={handleAcceptCall} onDecline={handleDeclineCall} />;
+      case 'calling':
+        return <OutgoingCallUI friend={friend} labelName={displayName} callData={callData} onCancel={hangUp} onToggleMic={toggleMic} onToggleCam={toggleCam} isMuted={isMuted} isCamOff={isCamOff} />;
+      case 'in-call':
+        return renderInCallComponent();
+      default:
+        return null;
+    }
+  };
+
+  // Save nickname so it shows the same name everywhere (Home + Chat)
+  const saveNickname = async () => {
+    if (!user || !friendUid) return;
+    setSavingNickname(true);
+    try {
+      // 1) Per-user nickname map
+      await __db
+        .collection('users')
+        .doc(user.uid)
+        .collection('nicknames')
+        .doc(friendUid)
+        .set({ nickname: customNickname || '' }, { merge: true });
+
+      // 2) Mirror to chat membership for easy Home consumption
+      await __db
+        .collection('chats')
+        .doc(chatId)
+        .collection('members')
+        .doc(user.uid)
+        .set({ peerNickname: customNickname || '' }, { merge: true });
+
+      // 3) Broadcast (optional) for other parts of the app to react without reload
+      try {
+        window.dispatchEvent(new CustomEvent('nickname-updated', { detail: { friendUid, nickname: customNickname || '' } }));
+      } catch (_) {}
+
+      showToast?.('Nickname saved');
+    } catch (e) {
+      console.error('Save nickname error:', e);
+      showToast?.('Could not save nickname');
+    } finally {
+      setSavingNickname(false);
+    }
+  };
+
+  // Copy ID & Nickname
+  const copyIdAndNickname = async () => {
+    try {
+      const idText = friendUid || friend?.uid || '';
+      const nick = customNickname || '';
+      const text = `ID: ${idText}\nNickname: ${nick}`;
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else if (typeof copyText === 'function') {
+        copyText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setAssigneeCopied(true);
+      setTimeout(() => setAssigneeCopied(false), 1200);
+      showToast?.('Copied to clipboard');
+    } catch (e) {
+      console.error('Copy failed', e);
+      showToast?.('Copy failed');
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 grid place-items-center p-0 sm:p-4 bg-black/30 backdrop-blur-sm">
+      <div className="w-full h-full sm:max-w-2xl sm:h-auto sm:max-h-[85vh] flex flex-col bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-none sm:rounded-2xl shadow-2xl border dark:border-slate-700 overflow-hidden">
+        <div className="flex-shrink-0 flex items-center justify-between p-3 border-b border-slate-200 dark:border-slate-700">
+          <div className="flex items-center gap-3">
+            <button onClick={onBack} className="p-2 rounded-full text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-700 transition">
+              <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" viewBox="0 0 20 20" fill="currentColor"><path fillRule="evenodd" d="M9.707 16.707a1 1 0 01-1.414 0l-6-6a1 1 0 010-1.414l6-6a1 1 0 011.414 1.414L5.414 9H17a1 1 0 110 2H5.414l4.293 4.293a1 1 0 010 1.414z" clipRule="evenodd" /></svg>
+            </button>
+            <div className="relative">
+              <div className="h-10 w-10 rounded-full bg-slate-300 dark:bg-slate-600 flex items-center justify-center">
+                {friend?.photoURL ? (
+                  <img src={friend.photoURL} className="h-full w-full rounded-full object-cover" />
+                ) : (
+                  <span className="font-bold text-lg text-white">{displayName[0]?.toUpperCase?.() || '?'}</span>
+                )}
+              </div>
+              <span className={`absolute bottom-0 right-0 block h-2.5 w-2.5 rounded-full border-2 border-white dark:border-slate-800 ${friend?.online ? 'bg-green-500' : 'bg-slate-400'}`}></span>
+            </div>
+            <div>
+              <div className="font-semibold">{displayName}</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">{friend?.online ? 'Online' : 'Offline'}</div>
+            </div>
+          </div>
+
+          {/* Invisible button between PFP block and Call button */}
+          <button
+            data-role="assignee-trigger"
+            aria-label="Open assigned user window"
+            title="Assigned user"
+            onClick={() => setAssigneeOpen(true)}
+            className="flex-1 h-10 bg-transparent cursor-pointer opacity-0 focus:opacity-100 outline-none"
+            style={{ WebkitTapHighlightColor: 'transparent' }}
+          />
+
+          <div className="flex items-center gap-2">
+            <button
+              title="Start a call"
+              onClick={() => setCallModeSelectOpen(true)}
+              disabled={!!activeCall}
+              className="px-3 py-2 rounded-lg bg-gradient-to-r from-blue-500 to-purple-500 text-white hover:from-blue-600 hover:to-purple-600 transition text-sm font-medium disabled:opacity-50"
+            >
+              📞 Call
+            </button>
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-4 bg-slate-50 dark:bg-slate-900">
+          {messages.length === 0 ? (
+            <div className="text-center text-slate-500 dark:text-slate-400 py-8">No messages yet. Say hello! 👋</div>
+          ) : (
+            messages.map(m => <MessageBubble key={m.id} message={m} own={m.senderId === user.uid} onOpenMenu={handleOpenMenu} />)
+          )}
+          <div ref={messagesEndRef} />
+        </div>
+        <ChatInput onSendMessage={sendMessage} disabled={!user || !friend} />
+      </div>
+
+      {menuState.open && (
+        <MessageMenu 
+          message={menuState.message}
+          own={menuState.message.senderId === user.uid}
+          position={{ x: menuState.x, y: menuState.y }}
+          onClose={handleCloseMenu}
+          onUnsend={handleUnsend}
+          onCopy={handleCopy}
+        />
+      )}
+
+      <CallModeSelector 
+        open={callModeSelectOpen} 
+        onClose={() => setCallModeSelectOpen(false)} 
+        onSelectMode={startCall}
+        friend={friend}
+      />
+
+      {/* Friend info popup & zoom viewer (existing) */}
+      {showFriendInfo && (
+        <FriendInfoPopup 
+          user={user}
+          friend={friend}
+          nickname={customNickname}
+          setNickname={setCustomNickname}
+          onClose={() => setShowFriendInfo(false)}
+        />
+      )}
+      {zoomPfp && (
+        <ZoomImage src={friend?.photoURL} onClose={() => setZoomPfp(false)} />
+      )}
+
+      {/* Centered Assigned User window (header shows nickname or name; no PFP edit) */}
+      {assigneeOpen && (
+        <div className="fixed inset-0 z-[70]">
+          <div className="absolute inset-0 bg-black/40" onClick={() => setAssigneeOpen(false)} />
+          <div className="relative z-[71] h-full w-full grid place-items-center p-4">
+            <div className="w-[min(92vw,440px)] rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-2xl overflow-hidden">
+              <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 dark:border-slate-700">
+                {/* Header shows nickname if set, else friend's display name */}
+                <div className="font-semibold">{displayName}</div>
+                <button
+                  onClick={() => setAssigneeOpen(false)}
+                  className="px-2 py-1 text-xs rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700"
+                  title="Close"
+                >
+                  ✕
+                </button>
+              </div>
+
+              {/* Big PFP preview */}
+              <div className="px-4 pt-4">
+                <div className="w-full flex flex-col items-center">
+                  <div className="h-40 w-40 sm:h-48 sm:w-48 rounded-full overflow-hidden bg-slate-300 dark:bg-slate-600 ring-4 ring-white dark:ring-slate-700">
+                    {friend?.photoURL ? (
+                      <img src={friend.photoURL} className="h-full w-full object-cover" alt="User avatar" />
+                    ) : (
+                      <div className="h-full w-full grid place-items-center text-white text-5xl font-bold">
+                        {displayName[0]?.toUpperCase?.() || '?'}
+                      </div>
+                    )}
+                  </div>
+                  <div className="mt-3 text-center">
+                    <div className="text-base font-semibold">{displayName}</div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400">ID: {friendUid || friend?.uid || '—'}</div>
+                  </div>
+                </div>
+              </div>
+
+              {/* ID + Copy; Nickname + Save (Enter to save) */}
+              <div className="p-4 space-y-3">
+                <div>
+                  <label className="text-xs font-medium text-slate-500 dark:text-slate-400">Assigned ID</label>
+                  <div className="mt-1 flex gap-2">
+                    <input
+                      readOnly
+                      value={friendUid || friend?.uid || ''}
+                      className="flex-1 min-w-0 h-9 px-2 rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-sm"
+                    />
+                    <button
+                      onClick={copyIdAndNickname}
+                      className="h-9 px-3 rounded-md border border-slate-300 dark:border-slate-600 text-sm"
+                    >
+                      {assigneeCopied ? 'Copied!' : 'Copy'}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-xs font-medium text-slate-500 dark:text-slate-400">Nickname</label>
+                  <input
+                    value={customNickname}
+                    onChange={e => setCustomNickname(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        saveNickname();
+                      }
+                    }}
+                    placeholder="Add a nickname"
+                    className="mt-1 w-full h-9 px-3 rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-sm"
+                  />
+                </div>
+
+                <div className="pt-1 flex justify-end">
+                  <button
+                    onClick={saveNickname}
+                    disabled={savingNickname}
+                    className="h-9 px-3 rounded-md bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-sm font-medium disabled:opacity-50"
+                  >
+                    {savingNickname ? 'Saving...' : 'Save'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {renderCallUI()}
+    </div>
+  );
+}
+    function Toast({text,onClose}){
+      if(!text) return null;
+      return (
+        <div className="fixed top-4 right-4 z-[90]">
+          <div className="px-4 py-3 rounded-lg shadow-lg text-white bg-gradient-to-r from-blue-600 to-purple-600 flex items-center gap-3">
+            <span>🔔</span>
+            <span className="text-sm">{text}</span>
+            <button onClick={onClose} className="ml-2 text-white/80 hover:text-white">✕</button>
+          </div>
+        </div>
+      );
+    }
+
+    const DangerConfirmModal = ({ open, title, body, confirmLabel="Unfriend", onCancel, onConfirm, loading }) => {
+      if (!open) return null;
+      return (
+        <div className="fixed inset-0 z-[60] bg-black/40 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white dark:bg-slate-800 dark:text-gray-100 rounded-2xl shadow-2xl border dark:border-slate-700 overflow-hidden">
+            <div className="px-5 py-4 border-b dark:border-slate-700 bg-gradient-to-r from-rose-500/10 to-red-600/10">
+              <div className="flex items-center gap-2 text-rose-600 dark:text-rose-300">
+                <span className="text-xl">💔</span>
+                <h3 className="text-lg font-semibold">{title}</h3>
+              </div>
+            </div>
+            <div className="px-5 py-4 text-sm text-gray-700 dark:text-gray-300">{body}</div>
+            <div className="px-5 py-4 flex items-center justify-end gap-2 bg-slate-50 dark:bg-slate-900/50">
+              <button onClick={onCancel} className="px-4 py-2 rounded-lg border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-800 hover:bg-gray-100 dark:hover:bg-slate-700 transition">
+                Cancel
+              </button>
+              <button onClick={onConfirm} disabled={loading} className="px-4 py-2 rounded-lg text-white bg-gradient-to-r from-rose-500 to-red-600 shadow hover:shadow-lg hover:from-rose-600 hover:to-red-700 disabled:opacity-60 transition">
+                {loading ? 'Removing…' : confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    };
+
+    function Home(){
+      const {theme,toggle}=useDarkMode();
+      const [user,setUser]=useState(null);
+      const [loading,setLoading]=useState(true);
+      const [displayName,setDisplayName]=useState('');
+      const [assignedId,setAssignedId]=useState('');
+      const [saving,setSaving]=useState(false);
+      const [msg,setMsg]=useState('');
+      const [friendIdInput,setFriendIdInput]=useState('');
+      const [searching,setSearching]=useState(false);
+      const [requests,setRequests]=useState([]);
+      const prevReqIdsRef = useRef(new Set());
+      const [toast,setToast]=useState(null);
+      const toastTimerRef=useRef(null);
+      const showToast=(t,ms=3500)=>{
+        setToast(t);
+        if(toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        toastTimerRef.current=setTimeout(()=>setToast(null),ms);
+      };
+      const [chats,setChats]=useState([]);
+      const [openChatId,setOpenChatId]=useState(null);
+      const [confirmOpen, setConfirmOpen] = useState(false);
+      const [confirmChat, setConfirmChat] = useState(null);
+      const [unfriending, setUnfriending] = useState(false);
+      const [isProfileOpen, setIsProfileOpen] = useState(false);
+      const [uploading, setUploading] = useState(false);
+
+      useEffect(()=>{
+        __auth.getRedirectResult().then(async(res)=>{
+          if(res && res.user){ setLoading(true); }
+        }).catch(e=>setMsg(`Sign-in error: ${e.message}`));
+      },[]);
+
+      useEffect(()=>{
+        const unsub=__auth.onAuthStateChanged(async(u)=>{
+          if(!u){
+            setUser(null); setLoading(false); return;
+          }
+          let unsubscribers = [];
+          try{
+            setMsg('');
+            setUser(u);
+            const aid = await ensureUserDocOnce(u);
+            setAssignedId(aid);
+            setDisplayName(u.displayName || (u.email && u.email.split('@')[0]) || '');
+
+            const onErr = (collection) => (err) => {
+                console.error(`${collection} listener error:`, err);
+                setMsg(`⚠️ Error listening to ${collection}. Check Firestore rules.`);
+            };
+
+            const offUser=__db.collection('users').doc(u.uid).onSnapshot(s=>{
+                const d=s.data()||{};
+                if(d.assignedId) setAssignedId(d.assignedId);
+                if(d.displayName) setDisplayName(d.displayName);
+                setUser(currentUser => ({...currentUser, ...d}));
+            }, onErr('user'));
+            unsubscribers.push(offUser);
+
+            const offReq = __db.collection('friendships')
+              .where('uids', 'array-contains', u.uid)
+              .onSnapshot(s => {
+                const pendingList = s.docs
+                  .map(d => ({ id: d.id, ...d.data() }))
+                  .filter(f => f.status === 'pending' && f.pendingFor === u.uid);
+
+                const list = pendingList.map(f => {
+                  const senderUid = f.uids.find(id => id !== u.uid);
+                  return { ...f, senderId: senderUid, senderName: f.requestedByName || 'Someone' };
+                });
+
+                const newIds = new Set(list.map(x=>x.id));
+                const prev = prevReqIdsRef.current;
+                const addedIds = [...newIds].filter(id => !prev.has(id));
+                if (addedIds.length > 0 && !loading) {
+                  const addedNames = list.filter(x => addedIds.includes(x.id)).map(x => x.senderName || 'Someone');
+                  showToast(`${addedNames.join(', ')} sent you a friend request`);
+                }
+                prevReqIdsRef.current = newIds;
+                setRequests(list);
+              }, onErr('friendships'));
+            unsubscribers.push(offReq);
+
+            const offChats=__db.collection('users').doc(u.uid).collection('chats').onSnapshot(s=>{
+                const list=[];
+                s.forEach(d=>list.push({chatId:d.id,...d.data()}));
+                setChats(list);
+            }, onErr(`user chats`));
+            unsubscribers.push(offChats);
+
+            window.addEventListener('beforeunload',()=>setOffline(u.uid));
+            setLoading(false);
+            return ()=>{ unsubscribers.forEach(unsub => unsub()); };
+          }catch(e){
+            console.error('Auth State/User Doc Error:', e);
+            setMsg(`⚠️ ${e.message}`);
+            setLoading(false);
+          }
+        });
+        return ()=>unsub();
+      },[]);
+
+      const handleImageUpload = async (file) => {
+        if (!file || !user) return;
+        if (file.size > 5 * 1024 * 1024) { setMsg('⚠️ File is too large. Max 5MB.'); return; }
+        setUploading(true); setMsg('Uploading photo...');
+        const formData = new FormData();
+        formData.append('file', file);
+        formData.append('upload_preset', cloudinaryConfig.uploadPreset);
+        try {
+          const res = await fetch(`https://api.cloudinary.com/v1_1/${cloudinaryConfig.cloudName}/image/upload`, { method: 'POST', body: formData });
+          const data = await res.json();
+          if (data.secure_url) {
+            const newPhotoURL = data.secure_url;
+            await user.updateProfile({ photoURL: newPhotoURL });
+            const updates = { photoURL: newPhotoURL, updatedAt: __serverTimestamp() };
+            await __db.collection('users').doc(user.uid).update(updates);
+            if(assignedId) {
+              try { await __db.collection('profiles').doc(assignedId).update(updates); } 
+              catch (e) { console.warn('Could not update photo in profiles index', e); }
+            }
+            setMsg('Profile photo updated! ✓');
+            setUser(u => ({...u, photoURL: newPhotoURL}));
+          } else { throw new Error(data.error?.message || 'Upload failed'); }
+        } catch (error) {
+          console.error('Image upload failed:', error);
+          setMsg(`⚠️ Upload error: ${error.message}`);
+        } finally { setUploading(false); }
+      };
+      
+      const logout=async()=>{
+        setMsg('');
+        try{ if(user) await setOffline(user.uid); }catch{}
+        await __auth.signOut();
+        setUser(null); setAssignedId(''); setDisplayName('');
+      };
+
+      const saveProfile=async()=>{
+        if(!user) return;
+        const name=(displayName||'').trim();
+        if(!name){ setMsg('Please enter a valid name.'); return; }
+        setSaving(true); setMsg('');
+        try{
+          if(user.displayName!==name){ await user.updateProfile({displayName:name}); }
+          let newId=assignedId; let generated=false;
+          if(!newId){ newId=await assignedIdFromEmail(user.email||''); generated=true; }
+          await __db.collection('users').doc(user.uid).set({ displayName:name, assignedId:newId, online:true, updatedAt:__serverTimestamp() },{merge:true});
+          await __db.collection('profiles').doc(newId).set({ assignedId:newId, uid:user.uid, displayName:name, email:user.email||'', photoURL: user.photoURL || '', updatedAt:__serverTimestamp() },{merge:true});
+          setAssignedId(newId);
+          setMsg(generated ? 'ID generated and profile saved 🎉' : 'Profile saved ✓');
+        }catch(e){
+          console.error('Save profile error:', e);
+          setMsg(`Error saving profile: ${e.message}`);
+        } finally{ setSaving(false); }
+      };
+
+      const copyMyId=async()=>{
+        if(!assignedId) return;
+        const ok=await copyText(assignedId);
+        setMsg(ok?'ID copied.':'Copy failed.');
+      };
+
+      const sendFriendRequestById=async()=>{
+        setMsg(''); if(!user) return;
+        const input=(friendIdInput||'').trim();
+        if(!input){ setMsg('Enter a valid Assigned ID.'); return; }
+        if(assignedId && input===assignedId){ setMsg('❌ That is your own ID.'); return; }
+        setSearching(true);
+        try{
+          const pf=await __db.collection('profiles').doc(input).get();
+          if(!pf.exists){ setMsg('❌ No user found for that ID.'); setSearching(false); return; }
+          const peer=pf.data();
+          const otherUid=peer.uid;
+          if(otherUid===user.uid){ setMsg('❌ That is your own ID.'); setSearching(false); return; }
+
+          const pairKey = pairChatId(user.uid, otherUid);
+          const friendshipRef = __db.collection('friendships').doc(pairKey);
+          const meChatRef = __db.collection('users').doc(user.uid).collection('chats').doc(pairKey);
+          const otherChatRef = __db.collection('users').doc(otherUid).collection('chats').doc(pairKey);
+          const meName = (displayName||user.displayName||user.email||'Me');
+          const otherName = (peer.displayName || peer.email || 'Friend');
+
+          await __db.runTransaction(async (tx)=>{
+            const fSnap = await tx.get(friendshipRef);
+            if (fSnap.exists) {
+              const f = fSnap.data();
+              if (f.status === 'accepted') throw new Error('You are already friends.');
+              if (f.status === 'pending' && f.requestedBy === otherUid) {
+                tx.update(friendshipRef, { status: 'accepted', updatedAt: __serverTimestamp() });
+                tx.set(meChatRef, { friendId: otherUid, friendName: otherName, friendPhotoURL: peer.photoURL || '', createdAt: __serverTimestamp() }, { merge:true });
+                tx.set(otherChatRef, { friendId: user.uid, friendName: meName, friendPhotoURL: user.photoURL || '', createdAt: __serverTimestamp() }, { merge:true });
+                return {status:'accepted_now', name:otherName};
+              } else if (f.status === 'pending' && f.requestedBy === user.uid) {
+                throw new Error('Request already sent.');
+              }
+              throw new Error('Friendship status unknown.');
+            } else {
+              tx.set(friendshipRef, {
+                uids: [user.uid, otherUid], status: 'pending', requestedBy: user.uid,
+                requestedByName: meName, pendingFor: otherUid, createdAt: __serverTimestamp()
+              });
+              return {status:'sent_now'};
+            }
+          }).then(res => {
+              if (res.status==='accepted_now') showToast(`You are now friends with ${res.name} 🎉`);
+              else showToast('Friend request sent! 👍');
+              setFriendIdInput('');
+          }).catch(e=>{ setMsg(`❌ ${e.message}`); });
+        }catch(e){
+          console.error(e);
+          setMsg(`❌ Error sending request: ${e.message}`);
+        }finally{ setSearching(false); }
+      };
+      
+      const handleRequestAction=async(req,action)=>{
+        if(!user) return;
+        const pairKey=req.id;
+        const friendshipRef = __db.collection('friendships').doc(pairKey);
+        const meChatRef = __db.collection('users').doc(user.uid).collection('chats').doc(pairKey);
+        const otherUid = req.uids.find(id => id !== user.uid);
+        const otherChatRef = __db.collection('users').doc(otherUid).collection('chats').doc(pairKey);
+        
+        try{
+          if(action==='accept'){
+              const otherUserSnap = await __db.collection('users').doc(otherUid).get();
+              const otherUserData = otherUserSnap.data() || {};
+              await __db.runTransaction(async tx=>{
+                  tx.update(friendshipRef,{status:'accepted', updatedAt:__serverTimestamp()});
+                  tx.set(meChatRef, { friendId: otherUid, friendName: req.senderName, friendPhotoURL: otherUserData.photoURL || '', createdAt: __serverTimestamp() }, { merge:true });
+                  tx.set(otherChatRef, { friendId: user.uid, friendName: (displayName||user.displayName), friendPhotoURL: user.photoURL || '', createdAt: __serverTimestamp() }, { merge:true });
+              });
+              showToast(`You are now friends with ${req.senderName} 🎉`);
+          }else{
+              await friendshipRef.delete();
+              showToast(`Request from ${req.senderName} declined.`);
+          }
+        } catch(e){
+            console.error('Request action failed:', e);
+            setMsg(`⚠️ Error handling request: ${e.message}`);
+        }
+      };
+
+      const handleUnfriend = async () => {
+        if (!confirmChat || !user) return;
+        setUnfriending(true);
+        try {
+          const chat = confirmChat;
+          const meUid = user.uid;
+          const otherUid = chat.friendId;
+          const pairKey = pairChatId(meUid, otherUid);
+          
+          const batch = __db.batch();
+          batch.delete(__db.collection('friendships').doc(pairKey));
+          batch.delete(__db.collection('users').doc(meUid).collection('chats').doc(pairKey));
+          batch.delete(__db.collection('users').doc(otherUid).collection('chats').doc(pairKey));
+          await batch.commit();
+          showToast(`Unfriended ${chat.friendName}.`);
+          if (openChatId === chat.chatId) { setOpenChatId(null); }
+        } catch (e) {
+          console.error('Unfriend error:', e);
+          setMsg(`⚠️ Could not unfriend. Error: ${e.message}`);
+        } finally {
+          setUnfriending(false); setConfirmOpen(false); setConfirmChat(null);
+        }
+      };
+
+      if(loading){
+        return <CoolerLoadingScreen />;
+      }
+      
+      if(!user){
+        const signInWithPopup = async () => {
+          try {
+            const result = await __auth.signInWithPopup(__googleProvider);
+            if (result.user) { setLoading(true); }
+          } catch (error) {
+            console.error("Popup sign-in error:", error);
+            setMsg(`⚠️ Sign-in failed: ${error.message}`);
+          }
+        };
+
+        return (
+          <div className="min-h-screen bg-slate-900 text-white flex flex-col items-center justify-center p-4">
+            <div className="w-full max-w-md text-center">
+              <h1 className="text-4xl sm:text-5xl font-bold mb-2">Welcome to <span className="text-primary">SecureChat</span></h1>
+              <p className="text-slate-400 mb-8">End-to-end encrypted messaging with advanced call features.</p>
+              <button onClick={signInWithPopup} className="w-full bg-gradient-to-r from-blue-500 to-purple-600 text-white font-bold py-3 px-4 rounded-lg hover:opacity-90 transition shadow-lg">
+                Sign In with Google
+              </button>
+              {msg && <p className="mt-4 text-red-400 text-sm">{msg}</p>}
+            </div>
+          </div>
+        );
+      }
+      
+      if(openChatId){
+          return <ChatPanel user={user} chatId={openChatId} onBack={()=>setOpenChatId(null)} showToast={showToast} />;
+      }
+
+      return (
+        <div className="min-h-screen bg-slate-100 dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+          <Navbar user={user} onLogout={logout} onOpenProfile={()=>setIsProfileOpen(true)} theme={theme} onToggleTheme={toggle} />
+          
+          <main className="max-w-4xl mx-auto p-4 sm:p-6">
+            {msg && <div className={`mb-4 px-3 py-2 rounded-lg text-sm ${msg.startsWith('⚠️') ? 'bg-red-500/10 text-red-500' : 'bg-blue-500/10 text-blue-500'}`}>{msg.replace('⚠️ ','')}</div>}
+            
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <section className="bg-white dark:bg-slate-800 p-5 rounded-xl shadow-md">
+                <h2 className="text-xl font-bold mb-4 border-b dark:border-slate-700 pb-2">Your Chats</h2>
+                {chats.length > 0 ? (
+                  <ul className="space-y-2 max-h-96 overflow-y-auto pr-2">
+                    {chats.map(chat => (
+                      <li key={chat.chatId} className="group flex items-center justify-between p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700/50 cursor-pointer transition-colors" onClick={()=>setOpenChatId(chat.chatId)}>
+                        <div className="flex items-center gap-3 overflow-hidden">
+                           <div className="h-10 w-10 rounded-full bg-slate-200 dark:bg-slate-700 flex-shrink-0">
+                                {chat.friendPhotoURL ? <img src={chat.friendPhotoURL} className="h-full w-full object-cover rounded-full" /> : <span className="grid place-items-center h-full w-full font-bold">{(chat.friendName || '?')[0].toUpperCase()}</span>}
+                           </div>
+                          <span className="font-medium truncate">{chat.friendName || '...'}</span>
+                        </div>
+                        <button 
+                          onClick={(e) => { e.stopPropagation(); setConfirmChat(chat); setConfirmOpen(true); }}
+                          className="opacity-0 group-hover:opacity-100 text-red-500 hover:text-red-700 p-1 text-xs transition-opacity"
+                          title={`Unfriend ${chat.friendName}`}
+                        >
+                          💔
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-sm text-slate-500 dark:text-slate-400">No active chats. Add a friend to start chatting!</p>
+                )}
+              </section>
+
+              <div className="space-y-6">
+                <section className="bg-white dark:bg-slate-800 p-5 rounded-xl shadow-md">
+                  <h2 className="text-xl font-bold mb-4 border-b dark:border-slate-700 pb-2">Add a Friend</h2>
+                  <div className="flex gap-2">
+                    <input 
+                      value={friendIdInput}
+                      onChange={e=>setFriendIdInput(e.target.value)}
+                      placeholder="Enter friend's Assigned ID"
+                      className="flex-1 bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-700 border rounded-lg px-3 py-2 outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    <button onClick={sendFriendRequestById} disabled={searching} className="px-4 py-2 rounded-lg bg-blue-500 text-white hover:bg-blue-600 disabled:opacity-60">
+                      {searching ? '...' : 'Add'}
+                    </button>
+                  </div>
+                </section>
+                
+                {requests.length > 0 && (
+                  <section className="bg-white dark:bg-slate-800 p-5 rounded-xl shadow-md animate-slide">
+                    <h2 className="text-xl font-bold mb-4 border-b dark:border-slate-700 pb-2 flex items-center gap-2">
+                        <svg xmlns="http://www.w3.org/2000/svg" className="h-6 w-6 text-blue-500" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" /></svg>
+                        Incoming Friend Requests
+                    </h2>
+                    <ul className="space-y-3">
+                      {requests.map(req => (
+                        <li key={req.id} className="flex items-center justify-between bg-slate-50 dark:bg-slate-700/50 p-2 rounded-lg">
+                          <span className="font-medium">{req.senderName}</span>
+                          <div className="flex gap-2">
+                            <button onClick={()=>handleRequestAction(req, 'accept')} className="px-3 py-1 text-sm rounded-md bg-green-500 text-white hover:bg-green-600">Accept</button>
+                            <button onClick={()=>handleRequestAction(req, 'decline')} className="px-3 py-1 text-sm rounded-md bg-red-500 text-white hover:bg-red-600">Decline</button>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
+              </div>
+            </div>
+          </main>
+          
+          <ProfileModal 
+            open={isProfileOpen}
+            onClose={() => setIsProfileOpen(false)}
+            user={user}
+            displayName={displayName}
+            setDisplayName={setDisplayName}
+            assignedId={assignedId}
+            saveProfile={saveProfile}
+            saving={saving}
+            copyMyId={copyMyId}
+            msg={msg}
+            uploading={uploading}
+            onImageUpload={handleImageUpload}
+          />
+
+          <DangerConfirmModal 
+            open={confirmOpen}
+            title={`Unfriend ${confirmChat?.friendName}?`}
+            body="This will remove them from your chats list and you will no longer be able to message them. This action cannot be undone."
+            onCancel={() => { setConfirmOpen(false); setConfirmChat(null); }}
+            onConfirm={handleUnfriend}
+            loading={unfriending}
+          />
+          
+          <Toast text={toast} onClose={()=>setToast(null)} />
+        </div>
+      );
+    }
+
+    ReactDOM.render(<Home />, document.getElementById('root'));
+  </script>
+</body>
+</html>
